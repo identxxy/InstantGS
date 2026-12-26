@@ -1,6 +1,8 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 #include <cuda_fp16.h>
 #include "common/formats.h"
+#include "common/lens.h"
 namespace launch_graph { class List; }
 struct Mean2DConicOpacity;
 // Each Gaussian's frequency statistics pack camera counts and the split grid shape into int32 words.
@@ -31,6 +33,7 @@ struct FreqCameraArgs
 	unsigned int seed_hash[2][kFreqMaxViews];
 	int st_H[kFreqMaxViews], st_W[kFreqMaxViews];
 	float tan_fovx[kFreqMaxViews], tan_fovy[kFreqMaxViews];
+	Lens lens[kFreqMaxViews];
 };
 
 namespace STATISTICS

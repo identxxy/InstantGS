@@ -21,6 +21,11 @@
 
 <p align="center"><sub>12 scenes from Mip-NeRF360, Tanks&amp;Temples, and Deep Blending, trained on one RTX 5090.</sub></p>
 
+> **This fork adds native fisheye and panorama support.** Photos with a COLMAP `OPENCV_FISHEYE` (Kannala-Brandt) or
+> `EQUIRECTANGULAR` camera are trained and rendered in their own projection, without undistortion or cube maps, also
+> beyond 180 degrees. See [Fisheye and panorama images](#fisheye-and-panorama-images). Pinhole scenes behave as
+> upstream. Everything else is the work of the InstantGS authors.
+
 This repository contains the official implementation of InstantGS, which redesigns both the 3DGS training
 algorithm and its GPU execution.
 
@@ -31,7 +36,7 @@ environment brings CUDA 12.9, PyTorch 2.8 and the compiler, so no system CUDA to
 compiles the CUDA extensions and the viewer for your GPU.
 
 ```bash
-git clone https://github.com/jonggul2/InstantGS.git
+git clone https://github.com/identxxy/InstantGS.git
 cd InstantGS
 conda env create --file environment.yml
 conda activate instantgs
@@ -87,6 +92,57 @@ The benchmark settings per dataset:
 | Mip-NeRF360 indoor: room, counter, kitchen, bonsai | `-i images_2 --compact_box_mult 0.25 --lambda_dssim 0.65` |
 | Tanks&Temples: truck, train | `--compact_box_mult 0.7 --lambda_dssim 1` |
 | Deep Blending: drjohnson, playroom | `--compact_box_mult 0.25 --lambda_dssim 0.65` |
+
+## Fisheye and panorama images
+
+```bash
+python train.py -s SCENE -m output/scene --eval -r 1 --compact_box_mult 0.25 --lambda_dssim 0.65
+python render.py -m output/scene
+```
+
+`SCENE` is a COLMAP model of the original photos; one scene may mix camera models:
+
+```
+SCENE/
+├── images/        the photos as taken
+├── masks/         optional, <camera_id>.png
+└── sparse/0/      cameras.bin images.bin points3D.bin
+```
+
+- **Fisheye**: `OPENCV_FISHEYE` with fx, fy, cx, cy, k1..k4. The principal point is used. Other fisheye models are not
+  supported.
+- **Panorama**: `EQUIRECTANGULAR` as in COLMAP (model 17: width, height). The image centre looks along +z, x points right
+  and y down, and the image must cover the full 360 x 180 degrees.
+- **Masks**: white (255) marks the pixels that count, everything else is ignored in training and in the PSNR and SSIM of
+  `--eval` and `render.py`; for LPIPS it is black in both images. One mask serves all photos of a camera. A fisheye photo
+  with black corners needs one, otherwise the black pixels are learned as content.
+- `--fisheye_max_angle` (default 110): Gaussians further from the optical axis are dropped for that view, in degrees. Set
+  it about 10 degrees above the largest angle with image content. If the distortion polynomial stops growing before, the
+  limit is lowered and printed.
+- `-r 1` trains at the full size; by default wider photos are reduced to 1600 pixels.
+- Depth is ordered by distance instead of z, and the near plane is a sphere.
+- The loss of a panorama is weighted by the cosine of the latitude, so every part of the sphere counts by its area. The
+  reported metrics are not weighted.
+
+Results with the commands above (every 8th photo held out, means of 3 runs) on one RTX 4090:
+
+| Scene | Photos | Time (s) | PSNR | SSIM | LPIPS |
+|---|---|---|---|---|---|
+| Kitchen_In (FIORD), fisheye | 467 of 1632 x 1632 | 0.79 | 28.52 | 0.876 | 0.175 |
+| Bridge_Out (FIORD), fisheye | 487 of 1632 x 1632 | 0.82 | 28.84 | 0.888 | 0.163 |
+| RetroOffice, panorama | 202 of 2048 x 1024 | 1.15 | 30.00 | 0.856 | 0.304 |
+
+[FIORD](https://arxiv.org/abs/2504.01732) photos are at half size with content up to 100 degrees from the axis;
+RetroOffice is synthetic ([TartanAir](https://theairlab.org/tartanair-dataset/)). Cutting the FIORD photos into 5 pinhole
+faces and training those in about the same time gave 0.9 and 1.2 dB less PSNR on the original photos.
+
+Limits: tested on these three scenes only. A Gaussian is still projected as one ellipse per view, which gets inaccurate for
+Gaussians that are large and close. The viewer has pinhole views only, and models trained on wide photos look hazy there
+beyond a field of view of about 60 degrees; use `render.py` for the photos' own projection.
+
+The projections are in `instantgs/rasterizer/lens.cuh` (both cameras) and `panorama.cuh` (the seam, and the plane around
+the poles in which Gaussians beyond 45 degrees of latitude are projected). Files changed from upstream say so in their
+first line.
 
 ## Viewer
 

@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 #include <cuda_runtime.h>
 #include <cstring>
@@ -9,7 +10,7 @@
 namespace launch_graph {
 
 constexpr int kMaxArgs = 40;
-constexpr unsigned int kMaxArgBytes = 704;
+constexpr unsigned int kMaxArgBytes = 1536;
 constexpr int kMaxRecords = 24;
 // A deps value is a mask of earlier records, or the all-ones value that means the record just before.
 constexpr unsigned int kAfterPrevious = 0xFFFFFFFFu;

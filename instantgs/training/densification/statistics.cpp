@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "training/densification/statistics.h"
 #include "training/densification/statistics_kernels.h"
 #include "training/densification/densification.h"
@@ -14,7 +15,7 @@ FreqSeedHash freqSeedHash(uint64_t seed)
 }
 
 void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& cameras,
-	const std::vector<float>& tanfovx, const std::vector<float>& tanfovy,
+	const std::vector<float>& tanfovx, const std::vector<float>& tanfovy, const std::vector<Lens>& lens,
 	const instantgs::FreqSettings& settings, const TrainingForwardStatistics& forward,
 	const instantgs::GaussianParameters& parameters, const at::Tensor& projected_grads,
 	const at::Tensor& pixel_gradient, const instantgs::TrainingStatistics& statistics, const bool probes)
@@ -52,6 +53,7 @@ void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& camer
 		chunk.st_W[k] = (int)st_map.size(-1);
 		chunk.tan_fovx[k] = tanfovx[b];
 		chunk.tan_fovy[k] = tanfovy[b];
+		chunk.lens[k] = lens[b];
 	}
 	const float* const scaling = scaling_raw.data_ptr<float>();
 	const float* const rotation = rotation_raw.data_ptr<float>();

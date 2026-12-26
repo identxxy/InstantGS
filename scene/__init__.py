@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import json
 import os
 import random
@@ -26,7 +27,7 @@ class Scene:
             print(f"Loading trained model at iteration {load_iteration}")
         scene_info = dataset_readers.read_colmap_scene_info(
             args.source_path, args.images, args.eval, require_point_cloud=training,
-            cam_extrinsics=cam_extrinsics)
+            cam_extrinsics=cam_extrinsics, fisheye_max_angle=args.fisheye_max_angle)
         train, test = scene_info.train_cameras, scene_info.test_cameras
         self.cameras_extent = scene_info.radius
         input_cameras = None

@@ -1,9 +1,10 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "rasterizer/kernels.h"
 
 #include "common/cuda.cuh"
 #include "common/overflow.cuh"
 #include "common/quantization.cuh"
-#include "rasterizer/projection.cuh"
+#include "rasterizer/panorama.cuh"
 #include "rasterizer/tile_walk.cuh"
 
 #include <algorithm>
@@ -51,16 +52,19 @@ __device__ vec3 computeColorFromSH(int idx, int deg, const vec3 pos,
 }
 
 
+__device__ __forceinline__ float4 filteredCovariance(const float3 cov)
+{
+	constexpr float kDeterminantFloor = 1e-6f;
+	const float det_cov = max(kDeterminantFloor, cov.x * cov.z - cov.y * cov.y);
+	return {cov.x + kFilterVariance, cov.y, cov.z + kFilterVariance, det_cov};
+}
+
 __device__ float4 computeCov2D(const float3 t, const float inv_tz, const ViewIntrinsics& intrinsics,
 	const vec3 scale, const vec4 rotation, const float* viewmatrix)
 {
 	const float3 clamped = clampCovarianceMean(perspectiveRatios(t, inv_tz), t.z, intrinsics);
 	const mat3 R = quatToRotation(rotation);
-	const float3 cov = projectCov(clamped, inv_tz, intrinsics, scale, R, viewmatrix).entries();
-
-	constexpr float kDeterminantFloor = 1e-6f;
-	const float det_cov = max(kDeterminantFloor, cov.x * cov.z - cov.y * cov.y);
-	return {cov.x + kFilterVariance, cov.y, cov.z + kFilterVariance, det_cov};
+	return filteredCovariance(projectCov(clamped, inv_tz, intrinsics, scale, R, viewmatrix).entries());
 }
 
 constexpr float kOffGridExtent = 11.1f;
@@ -87,7 +91,8 @@ inline OffGridBounds offGridBounds(const dim3 grid, const float compact_box_mult
 
 __device__ __forceinline__ bool offTileGridForAnyRotation(
 	const float3 p_view, const float inv_z, const float2 p, const vec3 s, const float* view,
-	const ViewIntrinsics& intrinsics, const float compact_box_mult, const OffGridBounds& bounds, bool& centre_off)
+	const ViewIntrinsics& intrinsics, const LensJacobian& J, const float compact_box_mult, const OffGridBounds& bounds,
+	bool& centre_off)
 {
 	const float gx = bounds.grid_max.x;
 	const float gy = bounds.grid_max.y;
@@ -97,6 +102,15 @@ __device__ __forceinline__ bool offTileGridForAnyRotation(
 		return false;
 	centre_off = true;
 	const float smax = fmaxf(s.x, fmaxf(s.y, s.z));
+	const float smax_sq = smax * smax * kOffGridVarianceMargin;
+	float row_x, row_y;
+	if (intrinsics.model != Lens::kPinhole)
+	{
+		row_x = J.u.x * J.u.x + J.u.y * J.u.y + J.u.z * J.u.z;
+		row_y = J.v.x * J.v.x + J.v.y * J.v.y + J.v.z * J.v.z;
+	}
+	else
+	{
 	const float2 clamped = clampCovarianceRatios(perspectiveRatios(p_view, inv_z), intrinsics);
 	const float ux0 = view[0] - clamped.x * view[2], ux1 = view[4] - clamped.x * view[6],
 		ux2 = view[8] - clamped.x * view[10];
@@ -104,9 +118,11 @@ __device__ __forceinline__ bool offTileGridForAnyRotation(
 		uy2 = view[9] - clamped.y * view[10];
 	const float jx = intrinsics.focal_x * inv_z;
 	const float jy = intrinsics.focal_y * inv_z;
-	const float smax_sq = smax * smax * kOffGridVarianceMargin;
-	const float bx = jx * jx * (ux0 * ux0 + ux1 * ux1 + ux2 * ux2) * smax_sq + kFilterVariance;
-	const float by = jy * jy * (uy0 * uy0 + uy1 * uy1 + uy2 * uy2) * smax_sq + kFilterVariance;
+	row_x = jx * jx * (ux0 * ux0 + ux1 * ux1 + ux2 * ux2);
+	row_y = jy * jy * (uy0 * uy0 + uy1 * uy1 + uy2 * uy2);
+	}
+	const float bx = row_x * smax_sq + kFilterVariance;
+	const float by = row_y * smax_sq + kFilterVariance;
 	if (!(bx <= kOffGridMaxVariance && by <= kOffGridMaxVariance))
 		return false;
 	const float ex = 2.0f * sqrtApprox(bounds.tmax_rotation * bx) + kOffGridSlack;
@@ -193,6 +209,7 @@ struct PairRequest
 {
 	float depth;
 	uint32_t tiles_count = 0u;
+	float pole = 0.0f;
 };
 
 __device__ __forceinline__ uint32_t reserveBlockPairs(const uint32_t count, unsigned int* emit_counter)
@@ -227,6 +244,7 @@ __device__ __forceinline__ void emitPackedPairs(const PreprocessArgs& a, const P
 	const Mean2DConicOpacity mean2D_conic_opacity, const uint32_t splat, const uint32_t off, const uint32_t cam)
 {
 	const uint32_t tiles_count = r.tiles_count;
+	const float4 con_o = negatedConicOpacity(mean2D_conic_opacity);
 	if (off >= a.emit_cap)
 		return;
 	const int packed_end_bit = packedKeyEndBit(a.packed_begin_bit);
@@ -235,7 +253,7 @@ __device__ __forceinline__ void emitPackedPairs(const PreprocessArgs& a, const P
 		padSentinels(a.point_list_keys_ids_unsorted, 0u, off, a.emit_cap, a.packed_begin_bit, packed_end_bit);
 		return;
 	}
-	if (tiles_count > FORWARD::kLargeSplatTiles)
+	if (tiles_count > FORWARD::kLargeSplatTiles && !polarSplat(con_o.w))
 	{
 		const unsigned int item = atomicAdd(a.emit_counter + FORWARD::kEmitCountedLarge, 1u);
 		if (item < a.counted_large_cap)
@@ -247,10 +265,16 @@ __device__ __forceinline__ void emitPackedPairs(const PreprocessArgs& a, const P
 	}
 
 	const uint32_t tile_base = CAMERA_BATCH ? cam * (uint32_t)(a.grid.x * a.grid.y) : 0u;
-	writePairKeys(mean2D_conic_opacity.xy, negatedConicOpacity(mean2D_conic_opacity), a.grid, a.compact_box_mult,
-		a.last_pixel, PairKeyEmit{a.point_list_keys_ids_unsorted, off, splat, tile_base, tiles_count, r.depth,
-			a.depth_scale, a.packed_begin_bit, packed_end_bit});
+	const PairKeyEmit emit{a.point_list_keys_ids_unsorted, off, splat, tile_base, tiles_count, r.depth,
+		a.depth_scale, a.packed_begin_bit, packed_end_bit};
+	if (a.intrinsics[cam].model == Lens::kEquirect)
+		writePanoramaKeys(mean2D_conic_opacity.xy, con_o, a.grid, a.compact_box_mult, a.last_pixel, r.pole, emit);
+	else
+		writePairKeys(mean2D_conic_opacity.xy, con_o, a.grid, a.compact_box_mult, a.last_pixel, emit);
 }
+
+// Marks a queued splat of the upper polar plane of a panorama; splat indices are below 2^31.
+constexpr uint32_t kUpperPole = 1u << 31;
 
 __device__ __forceinline__ void queueUncountedLargeSplat(const PreprocessArgs& a, const uint32_t splat,
 	const float depth)
@@ -282,22 +306,37 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 
 	const float* const point = a.orig_points + 3 * idx;
 	const float3 p_orig = {point[0], point[1], point[2]};
+	const bool pinhole = intrinsics.model == Lens::kPinhole;
 	float3 p_view;
-	if (!inFrontOfNearPlane(p_orig, view, p_view))
-		return false;
+	float2 point_image;
+	LensJacobian J{};
+	float inv_z = 0.0f, depth, pole = 0.0f;
+	if (pinhole)
+	{
+		if (!inFrontOfNearPlane(p_orig, view, p_view))
+			return false;
+		depth = p_view.z;
+		inv_z = rcpApprox(p_view.z);
+		point_image = projectToPixel(p_view, inv_z, intrinsics, a.image_centre);
+	}
+	else
+	{
+		p_view = transformPoint4x3(p_orig, view);
+		if (!projectSplat(p_view, intrinsics, point_image, J, depth, pole))
+			return false;
+	}
 
-	const float inv_z = rcpApprox(p_view.z);
-	float2 point_image = projectToPixel(p_view, inv_z, intrinsics, a.image_centre);
-
+	const bool panorama = intrinsics.model == Lens::kEquirect;
 	const vec3 scale = activateScale(a.scales[idx]);
 	bool centre_off = false;
-	if (offTileGridForAnyRotation(p_view, inv_z, point_image, scale, view,
-			intrinsics, a.compact_box_mult, a.off_grid, centre_off))
+	if (!panorama && offTileGridForAnyRotation(p_view, inv_z, point_image, scale, view,
+			intrinsics, J, a.compact_box_mult, a.off_grid, centre_off))
 		return false;
 	const float opacity_raw = a.opacities[idx];
 
 	const vec4 rotation = activateRotation(loadRotation(a.rotations, idx));
-	float4 cov = computeCov2D(p_view, inv_z, intrinsics, scale, rotation, view);
+	float4 cov = pinhole ? computeCov2D(p_view, inv_z, intrinsics, scale, rotation, view)
+		: filteredCovariance(projectCovLens(J, scale, quatToRotation(rotation), view).entries());
 
 	float det = (cov.x * cov.z - cov.y * cov.y);
 	if (det == 0.0f)
@@ -309,22 +348,58 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 
 	const float unfiltered_determinant = cov.w;
 	const __half opacity_h = __float2half_rn(sigmoidApprox(opacity_raw) * sqrtApprox(unfiltered_determinant * det_inv));
-	const Mean2DConicOpacity mean2D_conic_opacity = packConicOpacity(point_image, conic, opacity_h);
+	const Mean2DConicOpacity mean2D_conic_opacity = packConicOpacity(point_image, conic,
+		pole != 0.0f ? __hneg(opacity_h) : opacity_h);
 	const float4 con_o = negatedConicOpacity(mean2D_conic_opacity);
-	const auto geometry = prepareTileWalk(mean2D_conic_opacity.xy, con_o, a.grid, a.compact_box_mult, a.last_pixel);
-	if (!geometry.valid)
-		return false;
-	const bool uncounted = EMIT && geometry.rect_hi.x - geometry.rect_lo.x > FORWARD::kMaxCountedSlices;
+	bool uncounted = false;
+	uint32_t tiles_count = 0u;
 	a.means2D_conic_opacity[splat] = mean2D_conic_opacity;
-	const uint32_t tiles_count = uncounted ? 0u
-		: processTiles<Count>(geometry, con_o, mean2D_conic_opacity.xy, a.grid, PairKeyEmit{});
-	if (tiles_count == 0u && !rectangleTouched(geometry, mean2D_conic_opacity.xy, con_o, a.grid))
-		return false;
+	if (panorama)
+	{
+		// The centre always lies in the image: a splat with a valid ellipse is visible, as rectangleTouched decides below.
+		if (pole != 0.0f)
+		{
+			const PolarWalk walk = preparePolarWalk(point_image, con_o, a.grid, a.compact_box_mult, a.last_pixel, pole);
+			if (!walk.valid)
+				return false;
+			uncounted = EMIT && walk.large();
+			if (!uncounted)
+				tiles_count = polarTiles<Count>(walk, a.grid, PairKeyEmit{});
+		}
+		else
+		{
+			TileWalkGeometry walks[2];
+			for (int copy = 0; copy < 2; ++copy)
+			{
+				walks[copy] = prepareCopyWalk(panoramaCopy(point_image, a.last_pixel.x + 1.0f, copy), con_o, a.grid,
+					a.compact_box_mult, a.last_pixel);
+				uncounted |= EMIT && walks[copy].valid
+					&& walks[copy].rect_hi.x - walks[copy].rect_lo.x > FORWARD::kMaxCountedSlices;
+			}
+			if (!walks[0].valid && !walks[1].valid)
+				return false;
+			for (int copy = 0; copy < 2 && !uncounted; ++copy)
+				if (walks[copy].valid)
+					tiles_count += processTiles<Count>(walks[copy], con_o,
+						panoramaCopy(point_image, a.last_pixel.x + 1.0f, copy), a.grid, PairKeyEmit{});
+		}
+	}
+	else
+	{
+		const auto geometry = prepareTileWalk(mean2D_conic_opacity.xy, con_o, a.grid, a.compact_box_mult, a.last_pixel);
+		if (!geometry.valid)
+			return false;
+		uncounted = EMIT && geometry.rect_hi.x - geometry.rect_lo.x > FORWARD::kMaxCountedSlices;
+		if (!uncounted)
+			tiles_count = processTiles<Count>(geometry, con_o, mean2D_conic_opacity.xy, a.grid, PairKeyEmit{});
+		if (tiles_count == 0u && !rectangleTouched(geometry, mean2D_conic_opacity.xy, con_o, a.grid))
+			return false;
+	}
 	if (uncounted)
-		queueUncountedLargeSplat(a, (uint32_t)splat, p_view.z);
+		queueUncountedLargeSplat(a, (uint32_t)splat | (pole < 0.0f ? kUpperPole : 0u), depth);
 
 	if (a.cov2D_depth != nullptr)
-		storeCov2D(a.cov2D_depth, splat, cov, p_view.z);
+		storeCov2D(a.cov2D_depth, splat, cov, pole < 0.0f ? -depth : depth);
 	if constexpr (!EMIT)
 		a.tiles_touched[splat] = tiles_count;
 	if (tiles_count == 0u && !uncounted)
@@ -338,7 +413,7 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 	if constexpr (EMIT)
 	{
 		if (!uncounted)
-			pairs = {p_view.z, tiles_count};
+			pairs = {depth, tiles_count, pole};
 	}
 	return true;
 }
@@ -491,11 +566,55 @@ __device__ __forceinline__ uint32_t walkTilesBlock(LargeSplatWalkShared& sh,
 	return walked;
 }
 
+// Tests the tiles of a row of the polar plane in parallel and appends the ones the splat reaches.
+__device__ __forceinline__ void walkPolarBlock(LargeSplatWalkShared& sh, const PolarWalk& w, const dim3 grid,
+	const uint64_t key_without_tile, uint64_t* keys, const uint32_t tile_base, const uint64_t sentinel,
+	unsigned int* const reserve, const unsigned int cap)
+{
+	const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+	for (int row = w.row_lo; row <= w.row_hi; ++row)
+	{
+		float centre_y, half;
+		if (!w.row(row, centre_y, half))
+			continue;
+		for (int begin = 0; begin < (int)grid.x; begin += kLargeSplatThreads)
+		{
+			const int column = begin + tid;
+			const float dx = fabsf((float)(column * BLOCK_X + BLOCK_X / 2) - w.x0);
+			const bool hit = column < (int)grid.x && fminf(dx, w.W - dx) <= half + BLOCK_X && w.reaches(column, centre_y);
+			const uint32_t inclusive = __popc(__ballot_sync(kFullMask, hit) & (0xffffffffu >> (31 - lane)));
+			if (lane == 31)
+				sh.warp_total[warp] = inclusive;
+			__syncthreads();
+			uint32_t before = 0u, total = 0u;
+			#pragma unroll
+			for (int k = 0; k < kLargeSplatWarps; ++k)
+			{
+				before += k < warp ? sh.warp_total[k] : 0u;
+				total += sh.warp_total[k];
+			}
+			if (tid == 0)
+				sh.round_base = total != 0u ? atomicAdd(reserve, total) : 0u;
+			__syncthreads();
+			const uint32_t base = sh.round_base;
+			__syncthreads();
+			if (total == 0u || base >= cap)
+				continue;
+			if (total > cap - base)
+				for (uint32_t f = base + (uint32_t)tid; f < cap; f += kLargeSplatThreads)
+					keys[f] = sentinel;
+			else if (hit)
+				keys[base + before + inclusive - 1u] = key_without_tile
+					| tileKey(tile_base, (uint32_t)(row * (int)grid.x + column));
+		}
+	}
+}
+
 __global__ void __launch_bounds__(kLargeSplatThreads) walkLargeSplatsCUDA(uint4* __restrict__ large_splat_list,
 	unsigned int* __restrict__ emit_counter, const unsigned int emit_cap, const unsigned int counted_large_cap,
 	const unsigned int uncounted_large_cap, const Mean2DConicOpacity* __restrict__ means2D_conic_opacity,
 	const float compact_box_mult, const dim3 grid, const float2 last_pixel, const Divisor P, const int packed_begin_bit,
-	uint64_t* __restrict__ point_list_keys_ids_unsorted)
+	uint64_t* __restrict__ point_list_keys_ids_unsorted, const bool panorama)
 {
 	__shared__ LargeSplatWalkShared sh;
 	const unsigned int counted = min(emit_counter[FORWARD::kEmitCountedLarge], counted_large_cap);
@@ -513,14 +632,33 @@ __global__ void __launch_bounds__(kLargeSplatThreads) walkLargeSplatsCUDA(uint4*
 		}
 		else
 			item = large_splat_list[i];
-		const uint32_t splat = item.x, off = item.y, tiles = item.z;
+		const uint32_t splat = panorama ? item.x & ~kUpperPole : item.x, off = item.y, tiles = item.z;
 		const Mean2DConicOpacity mean2D_conic_opacity = means2D_conic_opacity[splat];
 		const float2 p = mean2D_conic_opacity.xy;
 		const float4 c = negatedConicOpacity(mean2D_conic_opacity);
-		const uint32_t written = walkTilesBlock(sh,
-			prepareTileWalk(p, c, grid, compact_box_mult, last_pixel), p, c, grid, splat, off, item.w,
-			point_list_keys_ids_unsorted, divide(splat, P) * (grid.x * grid.y), reserve ? UINT32_MAX : tiles,
-			packed_begin_bit, packed_end_bit, reserve ? emit_counter + FORWARD::kEmitPairs : nullptr, emit_cap);
+		if (panorama && polarSplat(c.w))
+		{
+			// Only queued without a count, see preprocessGaussian.
+			const PolarWalk walk = preparePolarWalk(p, c, grid, compact_box_mult, last_pixel, item.x & kUpperPole ? -1.0f : 1.0f);
+			if (walk.valid)
+				walkPolarBlock(sh, walk, grid, packBinningKeyPayload(item.w, splat, packed_begin_bit, packed_end_bit),
+					point_list_keys_ids_unsorted, divide(splat, P) * (grid.x * grid.y),
+					packedBinningSentinelKey(packed_begin_bit, packed_end_bit), emit_counter + FORWARD::kEmitPairs, emit_cap);
+			continue;
+		}
+		uint32_t written = 0u;
+		for (int copy = 0; copy < (panorama ? 2 : 1); ++copy)
+		{
+			const float2 q = panoramaCopy(p, last_pixel.x + 1.0f, copy);
+			const TileWalkGeometry g = panorama ? prepareCopyWalk(q, c, grid, compact_box_mult, last_pixel)
+				: prepareTileWalk(q, c, grid, compact_box_mult, last_pixel);
+			if (panorama && !g.valid)
+				continue;
+			written += walkTilesBlock(sh, g, q, c, grid, splat, off + written, item.w,
+				point_list_keys_ids_unsorted, divide(splat, P) * (grid.x * grid.y),
+				reserve ? UINT32_MAX : tiles - min(written, tiles),
+				packed_begin_bit, packed_end_bit, reserve ? emit_counter + FORWARD::kEmitPairs : nullptr, emit_cap);
+		}
 		if (threadIdx.x == 0 && !reserve && written != tiles)
 			padSentinels(point_list_keys_ids_unsorted, off, written, tiles, packed_begin_bit, packed_end_bit);
 	}
@@ -559,7 +697,8 @@ void FORWARD::preprocess(
 		out.point_list_keys_ids_unsorted, out.emit_counter, out.emit_cap, out.depth_scale, out.packed_begin_bit,
 		out.large_splat_list, out.counted_large_cap, divisor(B)};
 	for (int v = 0; v < B; ++v)
-		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v]);
+		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v],
+			cams.lens != nullptr ? cams.lens + v : nullptr);
 	const PreprocessKernel kernel = batch
 		? (emit ? preprocessCUDA<true, true> : preprocessCUDA<false, true>)
 		: (emit ? preprocessCUDA<true, false> : preprocessCUDA<false, false>);
@@ -582,7 +721,7 @@ void FORWARD::preprocess(
 			out.large_splat_list, out.emit_counter, out.emit_cap, out.counted_large_cap, uncounted_large_cap,
 			out.means2D_conic_opacity,
 			scene.compact_box_mult, out.grid, lastPixelCentre(W, H), divisor(scene.P), out.packed_begin_bit,
-			out.point_list_keys_ids_unsorted);
+			out.point_list_keys_ids_unsorted, cams.panorama());
 	}
 }
 
@@ -724,11 +863,12 @@ __device__ __forceinline__ void storeAppearance(const CollectedSplats collected,
 	splats.blue_and_neg_one[j & 1] = __halves2half2(__low2half(appearance.bo), __float2half_rn(-1.0f));
 }
 
-template <bool COLOR>
+template <bool COLOR, bool PANORAMA>
 __device__ __forceinline__ int fetchRound(
 	const cg::thread_block& block, const int i, const uint32_t begin, const int count, const int toDo,
 	const uint32_t* __restrict__ point_list, const Mean2DConicOpacity* __restrict__ means2D_conic_opacity,
-	const RGBOpacity* __restrict__ rgb_opacity, const float2 ref2, const CollectedSplats collected)
+	const RGBOpacity* __restrict__ rgb_opacity, const float2 ref2, const CollectedSplats collected,
+	const PanoramaTile& panorama)
 {
 	const int progress = i * BLOCK_SIZE + block.thread_rank();
 	if (progress < count)
@@ -736,8 +876,11 @@ __device__ __forceinline__ int fetchRound(
 		const int coll_id = point_list[begin + progress];
 		const Mean2DConicOpacity mean2D_conic_opacity = means2D_conic_opacity[coll_id];
 		const RGBOpacity appearance = rgb_opacity[coll_id];
-		storeRows(collected, block.thread_rank(), tileCholeskyTerms(mean2D_conic_opacity.xy,
-			unpackConicOpacity(mean2D_conic_opacity), ref2, __high2float(appearance.bo)));
+		float2 xy = mean2D_conic_opacity.xy;
+		float4 conic = unpackConicOpacity(mean2D_conic_opacity);
+		if constexpr (PANORAMA)
+			splatInTile(panorama, xy, conic);
+		storeRows(collected, block.thread_rank(), tileCholeskyTerms(xy, conic, ref2, __high2float(appearance.bo)));
 		if constexpr (COLOR)
 			storeAppearance(collected, block.thread_rank(), appearance);
 	}
@@ -905,16 +1048,27 @@ constexpr int kTileSplitAlign = 1 << kMaxBucketShift;
 static_assert(kTileSplitAlign % kColorFlush == 0 && BLOCK_SIZE % kTileSplitAlign == 0,
 	"part starts must be colour-flush points");
 
-template <bool SCALED, bool CHECKPOINTS>
+template <bool PANORAMA>
+__device__ __forceinline__ PanoramaTile panoramaTileAt(const float2 ref2, const int W, const int H)
+{
+	if constexpr (PANORAMA)
+		return panoramaTile({0.5f * ref2.x, 0.5f * ref2.y}, (float)W, (float)H);
+	else
+		return {};
+}
+
+template <bool SCALED, bool CHECKPOINTS, bool PANORAMA>
 __device__ __forceinline__ void renderWalk(const cg::thread_block& block, const uint32_t begin, const int count,
 	const uint32_t* __restrict__ point_list, const Mean2DConicOpacity* __restrict__ means2D_conic_opacity,
 	const RGBOpacity* __restrict__ rgb_opacity, const CollectedSplats collected,
 	const float2 pixf, const uint32_t local_pixel_id, const uint32_t bucket_mask, uint2* __restrict__ sampled_T_ar,
-	bool& done, const uint32_t contributor, PixelBlend& px, uint32_t& bucket_slot, const float T_start = 1.0f)
+	bool& done, const uint32_t contributor, PixelBlend& px, uint32_t& bucket_slot, const int W, const int H,
+	const float T_start = 1.0f)
 {
 	const int rounds = ((count + BLOCK_SIZE - 1) / BLOCK_SIZE);
 	int toDo = count;
 	const float2 ref2 = doubledTileReference(pixf, block.thread_rank());
+	const PanoramaTile panorama = panoramaTileAt<PANORAMA>(ref2, W, H);
 	const PixelRow row = pixelRow(collected, block.thread_rank());
 	const __half stop_T = stopThreshold(T_start);
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -922,8 +1076,8 @@ __device__ __forceinline__ void renderWalk(const cg::thread_block& block, const 
 		if (i != 0 && __syncthreads_count(done) == BLOCK_SIZE)
 			break;
 
-		const int pair_limit = fetchRound<true>(block, i, begin, count, toDo, point_list,
-			means2D_conic_opacity, rgb_opacity, ref2, collected);
+		const int pair_limit = fetchRound<true, PANORAMA>(block, i, begin, count, toDo, point_list,
+			means2D_conic_opacity, rgb_opacity, ref2, collected, panorama);
 		const uint32_t round_base = contributor + (uint32_t)i * BLOCK_SIZE;
 		const uint32_t exit_mask = CHECKPOINTS ? (bucket_mask & kColorFlushMask) : kColorFlushMask;
 		for (int j_begin = 0; !done && j_begin < pair_limit; j_begin += kBlendChunkSize)
@@ -947,23 +1101,25 @@ __device__ __forceinline__ void renderWalk(const cg::thread_block& block, const 
 	}
 }
 
+template <bool PANORAMA>
 __device__ __forceinline__ __half localExitTransmittance(const cg::thread_block& block,
 	const uint32_t begin, const int count, const uint32_t* __restrict__ point_list,
 	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const RGBOpacity* __restrict__ rgb_opacity,
-	const CollectedSplats collected, const float2 pixf, bool done)
+	const CollectedSplats collected, const float2 pixf, bool done, const int W, const int H)
 {
 	__half T = __float2half_rn(kHalfColorScale);
 	const int rounds = ((count + BLOCK_SIZE - 1) / BLOCK_SIZE);
 	int toDo = count;
 	const float2 ref2 = doubledTileReference(pixf, block.thread_rank());
+	const PanoramaTile panorama = panoramaTileAt<PANORAMA>(ref2, W, H);
 	const PixelRow row = pixelRow(collected, block.thread_rank());
 	const __half stop_T = stopThreshold(1.0f);
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
 	{
 		if (i != 0 && __syncthreads_count(done) == BLOCK_SIZE)
 			break;
-		const int pair_limit = fetchRound<false>(block, i, begin, count, toDo, point_list,
-			means2D_conic_opacity, rgb_opacity, ref2, collected);
+		const int pair_limit = fetchRound<false, PANORAMA>(block, i, begin, count, toDo, point_list,
+			means2D_conic_opacity, rgb_opacity, ref2, collected, panorama);
 		for (int j = 0; !done && j < pair_limit; j += 2)
 		{
 			if (stopped(T, stop_T))
@@ -1205,17 +1361,18 @@ __device__ __forceinline__ bool compositeEarlierTileSplits(const cg::thread_bloc
 	return earlier_stopped;
 }
 
+template <bool PANORAMA>
 __device__ __forceinline__ float tileSplitStartTransmittance(
 	const cg::thread_block& block, const FORWARD::TileSplit& tile_split, const uint32_t i,
 	const uint32_t first_tile_split, const int p, const bool last_tile_split, const uint32_t begin, const int count,
 	const uint32_t* __restrict__ point_list, const Mean2DConicOpacity* __restrict__ means2D_conic_opacity,
 	const RGBOpacity* __restrict__ rgb_opacity, const CollectedSplats collected, const float2 pixf, const bool inside,
-	const uint32_t local_pixel_id)
+	const uint32_t local_pixel_id, const int W, const int H)
 {
 	if (!last_tile_split)
 	{
-		const __half local_T = localExitTransmittance(
-			block, begin, count, point_list, means2D_conic_opacity, rgb_opacity, collected, pixf, !inside);
+		const __half local_T = localExitTransmittance<PANORAMA>(
+			block, begin, count, point_list, means2D_conic_opacity, rgb_opacity, collected, pixf, !inside, W, H);
 		tile_split.pixels.tile_split_local_T[i * BLOCK_SIZE + local_pixel_id] = local_T;
 		publishTileSplit(block, tile_split.tile_split_local_T_ready + i);
 	}
@@ -1243,7 +1400,7 @@ __device__ __forceinline__ void addEarlierColorToBucketStates(uint2* __restrict_
 	}
 }
 
-template <ForwardVariant VARIANT>
+template <ForwardVariant VARIANT, bool PANORAMA>
 __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_split, const uint32_t tile_splits,
 	const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
 	const uint32_t* __restrict__ per_tile_bucket_offset, uint32_t* __restrict__ bucket_to_tile,
@@ -1285,19 +1442,19 @@ __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_spli
 
 		const bool last_tile_split = s_last_tile_split != 0u;
 		const float T_start = p > 0
-			? tileSplitStartTransmittance(block, tile_split, i, first_tile_split, p, last_tile_split,
+			? tileSplitStartTransmittance<PANORAMA>(block, tile_split, i, first_tile_split, p, last_tile_split,
 				range.x + (uint32_t)tile_split_begin, tile_split_end - tile_split_begin, point_list,
 				means2D_conic_opacity, rgb_opacity,
-				collected, pixf, inside, local_pixel_id)
+				collected, pixf, inside, local_pixel_id, W, H)
 			: 1.0f;
 
 		bool done = !inside;
 		PixelBlend px = startBlend();
 		uint32_t bucket_slot = TRAINING ? s_slot_begin : 0u;
 		renderWalk<true,
-			TRAINING>(block, range.x + (uint32_t)tile_split_begin, tile_split_end - tile_split_begin, point_list,
+			TRAINING, PANORAMA>(block, range.x + (uint32_t)tile_split_begin, tile_split_end - tile_split_begin, point_list,
 			means2D_conic_opacity, rgb_opacity, collected, pixf, local_pixel_id, bucket_mask, sampled_T_ar,
-			done, (uint32_t)tile_split_begin, px, bucket_slot, T_start);
+			done, (uint32_t)tile_split_begin, px, bucket_slot, W, H, T_start);
 		const __half T_true = __float2half_rn(T_start * __half2float(px.T()));
 
 		if (!last_tile_split && !done)
@@ -1374,7 +1531,7 @@ __device__ __forceinline__ uint32_t orderedTile(const uint32_t linear_tile, cons
 	return tile_id;
 }
 
-template <ForwardVariant VARIANT>
+template <ForwardVariant VARIANT, bool PANORAMA>
 __device__ __forceinline__ void renderTile(const cg::thread_block& block, const uint32_t tile_id,
 	const FORWARD::TileSplit& tile_split, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
 	const uint32_t* __restrict__ per_tile_bucket_offset, uint32_t* __restrict__ bucket_to_tile,
@@ -1404,9 +1561,9 @@ __device__ __forceinline__ void renderTile(const cg::thread_block& block, const 
 
 	PixelBlend px = startBlend();
 	uint32_t bucket_slot = first_bucket;
-	renderWalk<false, TRAINING>(block, range.x, (int)(range.y - range.x), point_list,
+	renderWalk<false, TRAINING, PANORAMA>(block, range.x, (int)(range.y - range.x), point_list,
 		means2D_conic_opacity, rgb_opacity, collected, pixf, local_pixel_id, bucket_mask, sampled_T_ar,
-		done, 0u, px, bucket_slot);
+		done, 0u, px, bucket_slot, W, H);
 
 	const float3 color = blendedColor<false>(px, 1.0f);
 	const float total[NUM_CHANNELS] = {color.x, color.y, color.z};
@@ -1419,7 +1576,7 @@ __device__ __forceinline__ void renderTile(const cg::thread_block& block, const 
 		writeBucketTiles(block, tile_id, range, first_bucket, bucket_shift, last, bucket_to_tile);
 }
 
-template <ForwardVariant VARIANT>
+template <ForwardVariant VARIANT, bool PANORAMA>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges,
 	const uint32_t* __restrict__ point_list,
@@ -1438,7 +1595,7 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 	const CollectedSplats collected = {collected_rows, collected_slope, collected_rgb};
 	__shared__ typename BlockReduce::TempStorage temp_storage;
 	if ((int)linear_block >= tile_split.num_workers)
-		renderTile<VARIANT>(block, orderedTile(linear_block - (uint32_t)tile_split.num_workers, tile_order),
+		renderTile<VARIANT, PANORAMA>(block, orderedTile(linear_block - (uint32_t)tile_split.num_workers, tile_order),
 			tile_split, ranges, point_list, per_tile_bucket_offset, bucket_to_tile, sampled_T_ar, W, H, tiles,
 			means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, bg_color, out_color, collected, temp_storage);
 	else
@@ -1447,7 +1604,7 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 		if (linear_block >= tile_splits)
 			return;
 		const uint2 image_plan = __ldg(tile_split.image_plan);
-		renderTileSplits<VARIANT>(tile_split, tile_splits, ranges, point_list,
+		renderTileSplits<VARIANT, PANORAMA>(tile_split, tile_splits, ranges, point_list,
 			per_tile_bucket_offset, bucket_to_tile, sampled_T_ar, (int)image_plan.y, (int)image_plan.x,
 			W, H, tiles, means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib,
 			bg_color, out_color, collected, temp_storage);
@@ -1457,27 +1614,27 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 void FORWARD::render(const dim3 grid, dim3 block, Variant variant, const TileSplit& tile_split, const uint2* ranges,
 	const uint32_t* point_list, const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile, uint2* sampled_T_ar,
 	int W, int H, const Mean2DConicOpacity* means2D_conic_opacity, const RGBOpacity* rgb_opacity, uint32_t* n_contrib,
-	uint32_t* max_contrib, const float* bg_color, void* out_color, const TileOrderTable& tile_order,
+	uint32_t* max_contrib, const float* bg_color, void* out_color, const TileOrderTable& tile_order, const bool panorama,
 	cudaStream_t stream, launch_graph::List* record)
 {
-	const auto launch = [&](auto kernel, auto* pixels) {
-		launch_graph::launchOrRecord(stream, record, kernel, grid, block, 0u, tile_split, ranges,
+	const auto launch = [&](auto kernel, auto panorama_kernel, auto* pixels) {
+		launch_graph::launchOrRecord(stream, record, panorama ? panorama_kernel : kernel, grid, block, 0u, tile_split, ranges,
 			point_list, per_tile_bucket_offset, bucket_to_tile, sampled_T_ar, W, H, tileGrid(W, H),
 			means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, bg_color, pixels, tile_order);
 	};
 	switch (variant)
 	{
 	case Variant::kTraining:
-		launch(renderCUDA<Variant::kTraining>, static_cast<__half*>(out_color));
+		launch(renderCUDA<Variant::kTraining, false>, renderCUDA<Variant::kTraining, true>, static_cast<__half*>(out_color));
 		break;
 	case Variant::kTrainingBatch:
-		launch(renderCUDA<Variant::kTrainingBatch>, static_cast<__half*>(out_color));
+		launch(renderCUDA<Variant::kTrainingBatch, false>, renderCUDA<Variant::kTrainingBatch, true>, static_cast<__half*>(out_color));
 		break;
 	case Variant::kRender:
-		launch(renderCUDA<Variant::kRender>, static_cast<unsigned char*>(out_color));
+		launch(renderCUDA<Variant::kRender, false>, renderCUDA<Variant::kRender, true>, static_cast<unsigned char*>(out_color));
 		break;
 	case Variant::kRenderFP16:
-		launch(renderCUDA<Variant::kRenderFP16>, static_cast<__half*>(out_color));
+		launch(renderCUDA<Variant::kRenderFP16, false>, renderCUDA<Variant::kRenderFP16, true>, static_cast<__half*>(out_color));
 		break;
 	}
 }
@@ -1511,10 +1668,15 @@ template void FORWARD::fillBackground<FORWARD::Variant::kRenderFP16>(int, int, c
 
 int FORWARD::trainingResidentBlocks(int B)
 {
-	const auto kernel = B == 1 ? renderCUDA<Variant::kTraining> : renderCUDA<Variant::kTrainingBatch>;
-	int blocks = 0;
-	requireCuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, BLOCK_X * BLOCK_Y, 0),
-		"tile split render occupancy query");
+	const auto resident = [](auto kernel) {
+		int blocks = 0;
+		requireCuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, BLOCK_X * BLOCK_Y, 0),
+			"tile split render occupancy query");
+		return blocks;
+	};
+	const int blocks = B == 1
+		? std::min(resident(renderCUDA<Variant::kTraining, false>), resident(renderCUDA<Variant::kTraining, true>))
+		: std::min(resident(renderCUDA<Variant::kTrainingBatch, false>), resident(renderCUDA<Variant::kTrainingBatch, true>));
 	return requireResidentBlocks(blocks, "tile split render");
 }
 
@@ -1523,10 +1685,10 @@ void FORWARD::loadTrainingKernels(int B)
 	loadKernels("forward kernel load", walkLargeSplatsCUDA);
 	if (B == 1)
 		loadKernels("forward kernel load", preprocessCUDA<false, false>, preprocessCUDA<true, false>,
-			renderCUDA<Variant::kTraining>);
+			renderCUDA<Variant::kTraining, false>);
 	else
 		loadKernels("forward kernel load", preprocessCUDA<false, true>, preprocessCUDA<true, true>,
-			renderCUDA<Variant::kTrainingBatch>);
+			renderCUDA<Variant::kTrainingBatch, false>);
 }
 
 void FORWARD::loadRenderKernels(bool empty)
@@ -1535,5 +1697,5 @@ void FORWARD::loadRenderKernels(bool empty)
 		loadKernels("background kernel load", fillBackgroundCUDA<Variant::kRender>);
 	else
 		loadKernels("render kernel load", preprocessCUDA<false, false>, preprocessCUDA<true, false>,
-			walkLargeSplatsCUDA, renderCUDA<Variant::kRender>);
+			walkLargeSplatsCUDA, renderCUDA<Variant::kRender, false>);
 }

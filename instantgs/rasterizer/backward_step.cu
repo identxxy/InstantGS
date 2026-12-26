@@ -1,8 +1,9 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "rasterizer/kernels.h"
 
 #include "common/cuda.cuh"
 #include "common/overflow.cuh"
-#include "rasterizer/projection.cuh"
+#include "rasterizer/lens.cuh"
 #include "training/adam.cuh"
 
 #include <algorithm>
@@ -82,14 +83,21 @@ __device__ __forceinline__ float3 computeCov2DBackward(const int idx, const floa
 	const float3 dL_dconic = dL_dmean2D_conic_color[idx].dL_dconic2D;
 	const float3 mean_view = transformPoint4x3(mean, view_matrix);
 
-	const float inv_tz = rcpApprox(mean_view.z);
+	const bool pinhole = intrinsics.model == Lens::kPinhole;
+	const float inv_tz = pinhole ? rcpApprox(mean_view.z) : 0.0f;
 	const float2 ratios = perspectiveRatios(mean_view, inv_tz);
 	const float3 t = clampCovarianceMean(ratios, mean_view.z, intrinsics);
 
 	const float x_grad_mul = (ratios.x < -limx || ratios.x > limx) ? 0.0f : 1.0f;
 	const float y_grad_mul = (ratios.y < -limy || ratios.y > limy) ? 0.0f : 1.0f;
 
-	const ProjectedCov pc = projectCov(t, inv_tz, intrinsics, scale, R, view_matrix);
+	LensJacobian J{};
+	float2 pixel;
+	float range, pole = 0.0f;
+	if (!pinhole && !projectSplat(mean_view, intrinsics, pixel, J, range, pole))
+		return {0.0f, 0.0f, 0.0f};
+	const ProjectedCov pc = pinhole ? projectCov(t, inv_tz, intrinsics, scale, R, view_matrix)
+		: projectCovLens(J, scale, R, view_matrix);
 	const vec3 T0 = pc.T0, T1 = pc.T1;
 
 	const float3 cov = pc.entries();
@@ -121,6 +129,22 @@ __device__ __forceinline__ float3 computeCov2DBackward(const int idx, const floa
 	{
 		grad_scaled_rotation[k] += dL_du0 * T0[k];
 		grad_scaled_rotation[k] += dL_du1 * T1[k];
+	}
+
+	if (!pinhole)
+	{
+		vec3 w0, w1;
+		#pragma unroll
+		for (int k = 0; k < 3; ++k)
+		{
+			const vec3 axis = projectAxis(scale, R, viewAxis(view_matrix, k));
+			w0[k] = dot(axis, dL_du0);
+			w1[k] = dot(axis, dL_du1);
+		}
+		const float3 g = splatJacobianGradient(mean_view, intrinsics, pole, w0, w1);
+		const float gpx = grad2d.x * intrinsics.ndc_x, gpy = grad2d.y * intrinsics.ndc_y;
+		return transformVec4x3Transpose({g.x + gpx * J.u.x + gpy * J.v.x, g.y + gpx * J.u.y + gpy * J.v.y,
+			g.z + gpx * J.u.z + gpy * J.v.z}, view_matrix);
 	}
 
 	const vec3 depth_axis = projectAxis(scale, R, vec3(view_matrix[2], view_matrix[6], view_matrix[10]));
@@ -465,7 +489,7 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 
 void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
 	const unsigned int* visibility_filter_bits, const vec3* scales, const vec4* rotations, int width, int height,
-	const float* tan_fovx, const float* tan_fovy, const float* viewmatrix, const signed char* sh_rest,
+	const float* tan_fovx, const float* tan_fovy, const Lens* lens, const float* viewmatrix, const signed char* sh_rest,
 	const uint32_t* clamped_bits, const vec3* campos, const Mean2DConicColorGrad* dL_dmean2D_conic_color,
 	const float2* dL_dmean2D_abs, const float* dL_dopacity, const CameraImageIndices& image_indices,
 	const ShAdamState& sh, const AdamStep& step, cudaStream_t stream, launch_graph::List* record)
@@ -474,7 +498,8 @@ void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
 		constexpr int batch = decltype(b)::value;
 		BatchIntrinsics<batch> intrinsics;
 		for (int v = 0; v < batch; ++v)
-			intrinsics.view[v] = viewIntrinsics(width, height, tan_fovx[v], tan_fovy[v]);
+			intrinsics.view[v] = viewIntrinsics(width, height, tan_fovx[v], tan_fovy[v],
+				lens != nullptr ? lens + v : nullptr);
 		launch_graph::launchOrRecord(stream, record, preprocessAndStepCUDA<batch>, dim3(blocksFor(P, kShBatchThreads)),
 			dim3(kShBatchThreads), shBatchStageBytes(batch),
 			P, degree, means, visibility_filter_bits, scales, rotations,

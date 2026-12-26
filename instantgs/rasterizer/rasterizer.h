@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 
 #include <cstddef>
@@ -7,6 +8,7 @@
 #include <vector>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "common/lens.h"
 #include "common/formats.h"
 
 namespace launch_graph { class List; }
@@ -109,6 +111,9 @@ namespace CudaRasterizer
 			const float* tan_fovy;
 			CameraImageIndices image_indices;
 			float depth_scale = 0.0f;
+			const Lens* lens = nullptr;  // one per view; nullptr: pinhole
+			// The views of a batch share their camera model.
+			bool panorama() const { return lens != nullptr && lens->model == Lens::kEquirect; }
 		};
 
 		struct GaussianInputs

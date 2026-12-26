@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "loss.h"
 #include "common/batch.h"
 #include "common/launch_graph.h"
@@ -112,7 +113,7 @@ template <int TARGETS>
 __global__ void __launch_bounds__(kLossThreads) fusedssimCUDA(int H, int W, int CH, int strip_rows, float C1, float C2,
     const __half2* __restrict__ img1, const Targets<TARGETS> img2, __half2* __restrict__ dL_dpx2,
     float lambda_l1, float lambda_dssim, float lambda_l2, float gradient_scale, int channel_groups,
-    const Divisor strips_x) {
+    const Divisor strips_x, const bool masked, const float row_angle) {
   static_assert(TARGETS >= 2 && TARGETS <= kMaxBatchViews, "two to kMaxBatchViews targets");
   auto block = cg::this_thread_block();
   const unsigned tid = block.thread_rank();
@@ -154,11 +155,12 @@ __global__ void __launch_bounds__(kLossThreads) fusedssimCUDA(int H, int W, int 
       unsigned target_rows[2] = {};
       if (reads && unsigned(y) < unsigned(H)) {
         const __half2 image_px2 = img1[px2];
-        image_rows[0] = __low2float(image_px2);
+        // Masked pixels (target byte 0) match the target in every window and get no gradient.
         target_rows[0] = target[0];
+        image_rows[0] = masked && !target_rows[0] ? 0.0f : __low2float(image_px2);
         if (y + 1 < H) {
-          image_rows[1] = __high2float(image_px2);
           target_rows[1] = target[W];
+          image_rows[1] = masked && !target_rows[1] ? 0.0f : __high2float(image_px2);
         }
       }
       float grad[2];
@@ -190,11 +192,15 @@ __global__ void __launch_bounds__(kLossThreads) fusedssimCUDA(int H, int W, int 
               + ratio * __shfl_down_sync(kFullWarp, derivative[i], 1);
           filtered[i] = roll(filtered_sums[i], sum, ratio);
         }
-        grad[o] = pixelGradient(weights, filtered[0], filtered[1], filtered[2], center[o].x, center[o].y);
+        grad[o] = masked && center[o].y == 0.0f ? 0.0f
+            : pixelGradient(weights, filtered[0], filtered[1], filtered[2], center[o].x, center[o].y);
         center[o] = tap[2];
       }
 
       const int py = y - kStripHalo;
+      if (row_angle != 0.0f)
+        for (int o = 0; o < 2; ++o)
+          grad[o] *= sinf((py + o + 0.5f) * row_angle);
       if (writes && py >= y0)
         dL_dpx2[px2 - W + kStripHalo] = __floats2half2_rn(grad[0], py + 1 < H ? grad[1] : 0.0f);
     }
@@ -250,6 +256,8 @@ struct LossArgs {
   const __half2* img1;
   __half2* dL_dpx2;
   float lambda_l1, lambda_dssim, lambda_l2, gradient_scale;
+  bool masked;
+  float row_angle;  // latitude per row of a panorama, whose pixels count by their solid angle; otherwise 0
 };
 
 template <int TARGETS>
@@ -265,7 +273,8 @@ void recordImageLossGradient(launch_graph::Record& record, const LaunchConfig& l
                  const uint8_t* const* img2, int views) {
   launch_graph::describe(record, &fusedssimCUDA<TARGETS>, launch.grid, lossBlock(), 0u,
             a.H, a.W, a.CH, launch.strip_rows, a.C1, a.C2, a.img1, img2Of<TARGETS>(img2, views), a.dL_dpx2,
-            a.lambda_l1, a.lambda_dssim, a.lambda_l2, a.gradient_scale, launch.channel_groups, launch.strips_x);
+            a.lambda_l1, a.lambda_dssim, a.lambda_l2, a.gradient_scale, launch.channel_groups, launch.strips_x,
+            a.masked, a.row_angle);
 }
 
 int targetSlots(int views) {
@@ -278,10 +287,11 @@ int targetSlots(int views) {
 
 void recordLoss(launch_graph::Record& record, const __half2* pixels, const uint8_t* const* targets,
                 __half2* gradient, int views, int channels, int height, int width,
-                float C1, float C2, float lambda_l1, float lambda_dssim, float lambda_l2) {
+                float C1, float C2, float lambda_l1, float lambda_dssim, float lambda_l2,
+                bool masked, bool panorama) {
   const float gradient_scale = static_cast<float>(views) * pixelGradientScale(height * width);
   const LossArgs args{height, width, channels, C1, C2, pixels, gradient, lambda_l1, lambda_dssim, lambda_l2,
-    gradient_scale};
+    gradient_scale, masked, panorama ? 3.14159265358979f / height : 0.0f};
   const auto launch = launchConfig(views, channels, height, width);
   dispatchBatch<2>(targetSlots(views), [&](auto count) {
     recordImageLossGradient<count.value>(record, launch, args, targets, views);

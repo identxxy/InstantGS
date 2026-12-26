@@ -1,8 +1,9 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "training/densification/statistics_kernels.h"
 #include "common/cuda.cuh"
 #include "common/quantization.cuh"
 #include "common/overflow.cuh"
-#include "rasterizer/projection.cuh"
+#include "rasterizer/lens.cuh"
 #include <cmath>
 REGISTER_PAIR_OVERFLOW_TU
 namespace
@@ -95,6 +96,18 @@ __device__ __forceinline__ float projectedAxisLengthSq(const float Rt[9], const 
 	return u * u + v * v + kSquaredLengthOffset;
 }
 
+__device__ __forceinline__ float projectedAxisLengthSq(const float Rt[9], const float scale[3], const int j,
+	const LensJacobian& J)
+{
+	const float axx = Rt[0*3 + j] * scale[j];
+	const float axy = Rt[1*3 + j] * scale[j];
+	const float axz = Rt[2*3 + j] * scale[j];
+	const float u = J.u.x * axx + J.u.y * axy + J.u.z * axz;
+	const float v = J.v.x * axx + J.v.y * axy + J.v.z * axz;
+	constexpr float kSquaredLengthOffset = 1e-8f;
+	return u * u + v * v + kSquaredLengthOffset;
+}
+
 __device__ __forceinline__ bool activeGaussian(const float* __restrict__ c, const float op,
 	const float* __restrict__ dL_dmean2D_conic_color, const int idx, const float freq_opacity_threshold,
 	const float freq_grad_threshold2)
@@ -122,15 +135,24 @@ struct FreqCameraTerms
 	float fx[kFreqMaxViews], fy[kFreqMaxViews];
 	float inv_fx[kFreqMaxViews], inv_fy[kFreqMaxViews];
 	float grad_scale[kFreqMaxViews];
+	ViewIntrinsics view[kFreqMaxViews];
 };
 
+// A negative opacity marks a splat in the polar plane of a panorama, a negative depth the upper pole.
+__device__ __forceinline__ float storedPole(const Mean2DConicOpacity& splat, const float depth, const ViewIntrinsics& view)
+{
+	return view.model == Lens::kEquirect && __high2float(splat.conic_c_opacity) < 0.0f ? copysignf(1.0f, depth) : 0.0f;
+}
+
 __device__ __forceinline__ void accumulateFreqCamera(
-	const int idx, const float* __restrict__ c, const float2 mean2D, const float Rl[9], const float scale[3],
+	const int idx, const float* __restrict__ c, const Mean2DConicOpacity& splat, const float Rl[9], const float scale[3],
 	const FreqCameraArgs& cams, const FreqCameraTerms& terms, const int cam, FreqStats& stats,
 	const float eta_high_threshold, const float eta_low_threshold)
 {
 	const float cov_xx = c[0], cov_xy = c[1], cov_yy = c[2];
-	const float mx = mean2D.x, my = mean2D.y, depth = c[3];
+	const float2 mean2D = splat.xy;
+	const float mx = mean2D.x, my = mean2D.y, depth = fabsf(c[3]);
+	const float pole = storedPole(splat, c[3], terms.view[cam]);
 
 	const float fx = terms.fx[cam], fy = terms.fy[cam];
 	const float2 eps = hashNormal2(cams.seed_hash[0][cam], cams.seed_hash[1][cam], (unsigned int)idx);
@@ -138,21 +160,41 @@ __device__ __forceinline__ void accumulateFreqCamera(
 	const float L11 = sqrtApprox(fmaxf(cov_xx, kMinimumPivot));
 	const float L21 = divApprox(cov_xy, L11);
 	const float L22 = sqrtApprox(fmaxf(cov_yy - L21 * L21, kMinimumPivot));
-	const float sx = L11 * eps.x + mx;
-	const float sy = my + (L21 * eps.x + L22 * eps.y);
+	float sx = L11 * eps.x + mx;
+	float sy = my + (L21 * eps.x + L22 * eps.y);
+	if (pole != 0.0f) {
+		// The image frequencies are per pixel of the panorama.
+		LensJacobian unused;
+		float2 pixel;
+		float range;
+		if (!projectLens(unprojectSplat({sx, sy}, depth, terms.view[cam], pole), terms.view[cam], pixel, unused, range))
+			return;
+		sx = pixel.x;
+		sy = pixel.y;
+	}
 
 	const float inv_wavelength_min = sampleFrequency(cams.st_map[cam], cams.st_H[cam], cams.st_W[cam], sx, sy);
 
+	float Rt[9];
+	viewRotation(cams.R_view[cam], Rl, Rt);
+	float a2[3];
+	if (terms.view[cam].model != Lens::kPinhole) {
+		LensJacobian J{};
+		float2 pixel;
+		float range;
+		if (!projectLens(unprojectSplat(mean2D, depth, terms.view[cam], pole), terms.view[cam], pixel, J, range))
+			return;
+		#pragma unroll
+		for (int j = 0; j < 3; j++)
+			a2[j] = projectedAxisLengthSq(Rt, scale, j, J);
+	} else {
 	float J00, J02, J11, J12;
 	projectionJacobian((mx - terms.cx[cam]) * terms.inv_fx[cam], (my - terms.cy[cam]) * terms.inv_fy[cam],
 		rcpApprox(depth), fx, fy, terms.limx[cam], terms.limy[cam], J00, J02, J11, J12);
-	float Rt[9];
-	viewRotation(cams.R_view[cam], Rl, Rt);
-
-	float a2[3];
 	#pragma unroll
 	for (int j = 0; j < 3; j++)
 		a2[j] = projectedAxisLengthSq(Rt, scale, j, J00, J02, J11, J12);
+	}
 
 	++stats.accum_view_count;
 	#pragma unroll
@@ -233,7 +275,8 @@ __device__ __forceinline__ void accumulateProbeCameras(
 			continue;
 		const size_t splat = (size_t)c * n_points + idx;
 		const float2 mean2D = means2D_conic_opacity[splat].xy;
-		const float mx = mean2D.x, my = mean2D.y, depth = cov2D_depth[splat * kCov2DDepthFloats + kViewDepth];
+		const float signed_depth = cov2D_depth[splat * kCov2DDepthFloats + kViewDepth];
+		const float mx = mean2D.x, my = mean2D.y, depth = fabsf(signed_depth);
 		float Rt[9];
 		viewRotationSharedRl<COLS>(cams.R_view[c], &shared_geometry[0][col], Rt);
 		const __half* st_map = cams.st_map[c];
@@ -242,8 +285,11 @@ __device__ __forceinline__ void accumulateProbeCameras(
 		const __half2* dL_dpixels_px2 = cams.dL_dpixels_px2[c];
 		const float cx = terms.cx[c], cy = terms.cy[c];
 		const float limx = terms.limx[c], limy = terms.limy[c];
-		const float vec_x = (mx - cx) * (depth * terms.inv_fx[c]);
-		const float vec_y = (my - cy) * (depth * terms.inv_fy[c]);
+		const ViewIntrinsics& view = terms.view[c];
+		const bool pinhole = view.model == Lens::kPinhole;
+		const float3 centre = pinhole
+			? make_float3((mx - cx) * (depth * terms.inv_fx[c]), (my - cy) * (depth * terms.inv_fy[c]), depth)
+			: unprojectSplat(mean2D, depth, view, storedPole(means2D_conic_opacity[splat], signed_depth, view));
 		const float grad_scale = terms.grad_scale[c];
 
 		#pragma unroll
@@ -257,25 +303,38 @@ __device__ __forceinline__ void accumulateProbeCameras(
 			const float lx = (float)gx * probe_radius * scale[0];
 			const float ly = (float)gy * probe_radius * scale[1];
 			const float lz = (float)gz * probe_radius * scale[2];
-			const float pcx = vec_x + (Rt[0] * lx + Rt[1] * ly + Rt[2] * lz);
-			const float pcy = vec_y + (Rt[3] * lx + Rt[4] * ly + Rt[5] * lz);
-			const float pcz = depth + (Rt[6] * lx + Rt[7] * ly + Rt[8] * lz);
-			if (!(pcz > kNearPlane))
-				continue;
-			const float inv_pcz = rcpApprox(pcz);
-			const float pcx_z = pcx * inv_pcz, pcy_z = pcy * inv_pcz;
-			const float sxp = fx * pcx_z + cx;
-			const float syp = fy * pcy_z + cy;
+			const float pcx = centre.x + (Rt[0] * lx + Rt[1] * ly + Rt[2] * lz);
+			const float pcy = centre.y + (Rt[3] * lx + Rt[4] * ly + Rt[5] * lz);
+			const float pcz = centre.z + (Rt[6] * lx + Rt[7] * ly + Rt[8] * lz);
+			LensJacobian J{};
+			float sxp, syp, inv_pcz = 0.0f, pcx_z = 0.0f, pcy_z = 0.0f;
+			if (pinhole) {
+				if (!(pcz > kNearPlane))
+					continue;
+				inv_pcz = rcpApprox(pcz);
+				pcx_z = pcx * inv_pcz, pcy_z = pcy * inv_pcz;
+				sxp = fx * pcx_z + cx;
+				syp = fy * pcy_z + cy;
+			} else {
+				float2 pixel;
+				float range;
+				if (!projectLens(make_float3(pcx, pcy, pcz), view, pixel, J, range))
+					continue;
+				sxp = pixel.x;
+				syp = pixel.y;
+			}
 			if (sxp < 0.0f || sxp >= st_W || syp < 0.0f || syp >= st_H)
 				continue;
 
 			const float inv_pwavelength_min = sampleFrequency(st_map, st_H, st_W, sxp, syp);
-			float pJ00, pJ02, pJ11, pJ12;
-			projectionJacobian(pcx_z, pcy_z, inv_pcz, fx, fy, limx, limy, pJ00, pJ02, pJ11, pJ12);
+			float pJ00 = 0.0f, pJ02 = 0.0f, pJ11 = 0.0f, pJ12 = 0.0f;
+			if (pinhole)
+				projectionJacobian(pcx_z, pcy_z, inv_pcz, fx, fy, limx, limy, pJ00, pJ02, pJ11, pJ12);
 			float a_max = 0.0f;
 			#pragma unroll
 			for (int j = 0; j < 3; ++j)
-				a_max = fmaxf(a_max, projectedAxisLengthSq(Rt, scale, j, pJ00, pJ02, pJ11, pJ12));
+				a_max = fmaxf(a_max, pinhole ? projectedAxisLengthSq(Rt, scale, j, pJ00, pJ02, pJ11, pJ12)
+					: projectedAxisLengthSq(Rt, scale, j, J));
 			const float p_eta_max = sqrtApprox(a_max) * inv_pwavelength_min;
 
 			const int out = probe_slot * kProbeCells + pid;
@@ -354,7 +413,7 @@ __global__ void __launch_bounds__(kThreads) updateFreqStatsCUDA(const __grid_con
 					stats = a.freq_stats[idx];
 					geometry_loaded = true;
 				}
-				accumulateFreqCamera(idx, cc, a.means2D_conic_opacity[splat].xy, Rl, scale, a.cams,
+				accumulateFreqCamera(idx, cc, a.means2D_conic_opacity[splat], Rl, scale, a.cams,
 					a.terms, c, stats, a.eta_high_threshold, a.eta_low_threshold);
 				active_bits |= 1u << c;
 			}
@@ -412,7 +471,8 @@ FreqCameraTerms freqCameraTerms(const FreqCameraArgs& cams, const int B)
 		const int width = cams.st_W[c], height = cams.st_H[c];
 		t.cx[c] = (width - 1.0f) * 0.5f;
 		t.cy[c] = (height - 1.0f) * 0.5f;
-		const ViewIntrinsics view = viewIntrinsics(width, height, cams.tan_fovx[c], cams.tan_fovy[c]);
+		const ViewIntrinsics view = viewIntrinsics(width, height, cams.tan_fovx[c], cams.tan_fovy[c], &cams.lens[c]);
+		t.view[c] = view;
 		t.limx[c] = view.limx;
 		t.limy[c] = view.limy;
 		t.fx[c] = view.focal_x;

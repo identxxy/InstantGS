@@ -1,4 +1,6 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
+#include "common/lens.h"
 #include <array>
 #include <cstdint>
 #include <ATen/core/Tensor.h>
@@ -21,7 +23,7 @@ struct TrainingStatistics;
 }
 
 void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& cameras,
-	const std::vector<float>& tanfovx, const std::vector<float>& tanfovy,
+	const std::vector<float>& tanfovx, const std::vector<float>& tanfovy, const std::vector<Lens>& lens,
 	const instantgs::FreqSettings& settings, const TrainingForwardStatistics& forward,
 	const instantgs::GaussianParameters& parameters, const at::Tensor& projected_grads,
 	const at::Tensor& pixel_gradient, const instantgs::TrainingStatistics& statistics, bool probes);

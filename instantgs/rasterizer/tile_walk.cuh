@@ -1,6 +1,8 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 #include "rasterizer/projection.cuh"
 #include <cfloat>
+#include <climits>
 
 __device__ inline float2 computeEllipseIntersection(const float4 con_o, const float disc, const float t, const float2 p,
 	const bool along_y, const float u_line, const float inv_a_v)
@@ -141,7 +143,8 @@ constexpr float kCutoffMarginBase = 0.0625f;
 constexpr float kCutoffMarginTerms = 1.0f / 262144.0f;
 
 __device__ __forceinline__ TileWalkGeometry prepareTileWalk(
-	const float2 p, const float4 con_o, const dim3 grid, const float compact_box_mult, const float2 last_pixel)
+	const float2 p, const float4 con_o, const dim3 grid, const float compact_box_mult, const float2 last_pixel,
+	const int2 columns = {0, INT_MAX})
 {
 	TileWalkGeometry g;
 	g.valid = false;
@@ -158,9 +161,9 @@ __device__ __forceinline__ TileWalkGeometry prepareTileWalk(
 	const float2 lo = { p.x - radius.x, p.y - radius.y };
 	const float2 hi = { p.x + radius.x, p.y + radius.y };
 
-	const int2 rect_lo = { max(0, min((int)grid.x, (int)(lo.x / BLOCK_X))),
+	const int2 rect_lo = { max(max(0, columns.x), min((int)grid.x, (int)(lo.x / BLOCK_X))),
 		max(0, min((int)grid.y, (int)(lo.y / BLOCK_Y))) };
-	const int2 rect_hi = { max(0, min((int)grid.x, (int)(hi.x / BLOCK_X + 1))),
+	const int2 rect_hi = { max(rect_lo.x, min(min((int)grid.x, columns.y), (int)(hi.x / BLOCK_X + 1))),
 		max(0, min((int)grid.y, (int)(hi.y / BLOCK_Y + 1))) };
 	const int tiles_x = rect_hi.x - rect_lo.x;
 	const int tiles_y = rect_hi.y - rect_lo.y;

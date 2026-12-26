@@ -1,7 +1,9 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 
 #include "common/cuda.cuh"
 #include "common/gaussian.cuh"
+#include "common/lens.h"
 #include "rasterizer/rasterizer.h"
 
 constexpr float kNearPlane = 0.2f;
@@ -22,10 +24,17 @@ constexpr float kFrustumGuard = 1.3f;
 struct ViewIntrinsics
 {
 	float limx, limy, focal_x, focal_y, inv_tan_fovx, inv_tan_fovy;
+	int model = Lens::kPinhole;
+	float cx = 0.0f, cy = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f, k4 = 0.0f, max_angle = 0.0f;
+	float ndc_x = 0.0f, ndc_y = 0.0f;  // pixels to the units of the mean gradient
 };
 
-inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_fovx, const float tan_fovy)
+inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_fovx, const float tan_fovy,
+	const Lens* lens = nullptr)
 {
+	if (lens != nullptr && lens->model != Lens::kPinhole)
+		return {0.0f, 0.0f, lens->fx * W, lens->fy * H, 0.0f, 0.0f, lens->model, lens->cx * W - 0.5f, lens->cy * H - 0.5f,
+			lens->k1, lens->k2, lens->k3, lens->k4, lens->max_angle, 2.0f / W, 2.0f / H};
 	return {kFrustumGuard * tan_fovx, kFrustumGuard * tan_fovy, W / (2.0f * tan_fovx), H / (2.0f * tan_fovy),
 		1.0f / tan_fovx, 1.0f / tan_fovy};
 }

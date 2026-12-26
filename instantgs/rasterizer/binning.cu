@@ -1,8 +1,9 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "rasterizer/buffers.h"
 
 #include "common/cuda.cuh"
 #include "rasterizer/pairs.h"
-#include "rasterizer/projection.cuh"
+#include "rasterizer/panorama.cuh"
 #include "rasterizer/tile_schedule.cuh"
 #include "rasterizer/tile_walk.cuh"
 
@@ -20,7 +21,8 @@ __global__ void __launch_bounds__(kDuplicateThreads) duplicateWithKeys(int B, co
 	const float compact_box_mult, const float* orig_points, const float* viewmatrix,
 	const CameraImageIndices image_indices,
 	const Mean2DConicOpacity* means2D_conic_opacity, const uint32_t* offsets, uint64_t* point_list_keys_ids_unsorted,
-	dim3 grid, const float2 last_pixel, int packed_begin_bit, int packed_end_bit, const float depth_scale)
+	dim3 grid, const float2 last_pixel, int packed_begin_bit, int packed_end_bit, const float depth_scale,
+	const bool sort_by_range, const bool panorama)
 {
 	const uint32_t splat = cg::this_grid().thread_rank();
 	const int total = CAMERA_BATCH ? B * (int)P.d : (int)P.d;
@@ -36,13 +38,22 @@ __global__ void __launch_bounds__(kDuplicateThreads) duplicateWithKeys(int B, co
 	const int idx = (int)(splat - camera * P.d);
 	const float* const point = orig_points + 3 * idx;
 	const float3 p_orig = {point[0], point[1], point[2]};
-	const float depth = transformPoint4x3Z(p_orig,
-		CAMERA_BATCH ? viewmatrix + image_indices.index[camera] * 16 : viewmatrix);
+	const float* const view = CAMERA_BATCH ? viewmatrix + image_indices.index[camera] * 16 : viewmatrix;
+	float depth = transformPoint4x3Z(p_orig, view);
+	if (sort_by_range)
+	{
+		const float2 xy = transformPoint4x3XY(p_orig, view);
+		depth = sqrtf(xy.x * xy.x + xy.y * xy.y + depth * depth);
+	}
 	const Mean2DConicOpacity mean2D_conic_opacity = means2D_conic_opacity[splat];
-	writePairKeys(mean2D_conic_opacity.xy, negatedConicOpacity(mean2D_conic_opacity), grid, compact_box_mult,
-		last_pixel,
-		PairKeyEmit{point_list_keys_ids_unsorted, off, splat, tile_base, expected, depth, depth_scale,
-			packed_begin_bit, packed_end_bit});
+	const PairKeyEmit emit{point_list_keys_ids_unsorted, off, splat, tile_base, expected, depth, depth_scale,
+		packed_begin_bit, packed_end_bit};
+	const float4 con_o = negatedConicOpacity(mean2D_conic_opacity);
+	if (panorama)
+		writePanoramaKeys(mean2D_conic_opacity.xy, con_o, grid, compact_box_mult, last_pixel,
+			copysignf(1.0f, transformPoint4x3XY(p_orig, view).y), emit);
+	else
+		writePairKeys(mean2D_conic_opacity.xy, con_o, grid, compact_box_mult, last_pixel, emit);
 }
 
 namespace {
@@ -548,7 +559,8 @@ void CudaRasterizer::duplicatePairs(const Rasterizer::GaussianInputs& scene, con
 			blocksFor(B * scene.P, kDuplicateThreads), kDuplicateThreads, 0, B, divisor(scene.P),
 			scene.compact_box_mult, scene.means3D, cams.viewmatrix, cams.image_indices, geometry.means2D_conic_opacity,
 			geometry.point_offsets, binning.point_list_keys_ids_unsorted, grid,
-			lastPixelCentre(image.width, image.height), packed_begin_bit, packed_end_bit, cams.depth_scale);
+			lastPixelCentre(image.width, image.height), packed_begin_bit, packed_end_bit, cams.depth_scale,
+			cams.lens != nullptr && cams.lens->model != Lens::kPinhole, cams.panorama());
 	};
 	if (B > 1)
 		launch(std::true_type{});

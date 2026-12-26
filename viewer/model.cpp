@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "model.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -71,6 +73,7 @@ int max_iteration(const std::string& folder) {
 std::vector<CameraEntry> read_cameras_json(const std::string& path) {
     const json::Value root = json::parse(read_text(path), path);
     std::vector<CameraEntry> out;
+    bool wide = false;
     for (const json::Value& c : root.array()) {
         CameraEntry e;
         e.id = (int)c.at("id").number();
@@ -95,8 +98,16 @@ std::vector<CameraEntry> read_cameras_json(const std::string& path) {
             fail_value(path, "camera " + e.name + " width, height, fx and fy", "greater than 0",
                        std::to_string(e.width) + ", " + std::to_string(e.height) + ", " + std::to_string(e.fx) + ", "
                        + std::to_string(e.fy));
+        // The viewer has pinhole cameras only: it opens a fisheye or panorama photo at 60 degrees.
+        if (c.obj.count("camera_model")) {
+            e.fx = e.fy = std::max(e.width, e.height) / (2 * std::tan(M_PI / 6));
+            wide = true;
+        }
         out.push_back(e);
     }
+    if (wide)
+        std::cerr << "instantgs-viewer: this model was trained on fisheye or panorama photos. Views are pinhole and get "
+                     "hazy beyond a field of view of about 60 degrees; render.py shows the photos' own projection.\n";
     if (out.empty()) fail_value(path, "camera count", "at least 1", "0");
     return out;
 }

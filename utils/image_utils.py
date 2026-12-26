@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 from functools import cache
 import torch
 from utils.general_utils import ProgressBar
@@ -48,11 +49,15 @@ class ImageMetrics:
         self.scores = {metric: [] for metric in active_metrics}
 
     @torch.no_grad()
-    def add(self, images):
+    def add(self, images, *, masked=False):
         for prediction, target in images:
             image, gt_image = image_ops.metric_image_pair(prediction, target)
-            self.scores["SSIM"].append(ssim(image, gt_image))
-            self.scores["PSNR"].append(psnr(image, gt_image))
+            valid = ...
+            if masked:  # Masked pixels do not count in PSNR and SSIM; for LPIPS they are black in both images.
+                valid = target.ne(0).any(0)
+                image = image * valid
+            self.scores["SSIM"].append(ssim(image, gt_image, valid))
+            self.scores["PSNR"].append(psnr(image[..., valid], gt_image[..., valid]))
             if self.lpips is not None:
                 self.scores["LPIPS"].append(self.lpips(image, gt_image))
 

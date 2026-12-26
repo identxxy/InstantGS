@@ -1,7 +1,8 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import random
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import lru_cache, partial
 from typing import NamedTuple
 import numpy as np
 import torch
@@ -19,29 +20,45 @@ class CameraMetadata(NamedTuple):
     image_name: str
     width: int
     height: int
+    mask_path: str = ""
+    lens: tuple = ()  # empty (pinhole) or model, fx/W, fy/H, cx/W, cy/H, k1..k4, max_angle
 
 
-def decode_images(cam_infos, *, prefetch):
+@lru_cache(maxsize=None)
+def load_mask(path, height, width):
+    with Image.open(path) as image:
+        return np.asarray(image.resize((width, height), Image.BOX)) == 255
+
+
+def decode_images(cam_infos, *, prefetch, masked):
     with ThreadPoolExecutor(max_workers=worker_count(len(cam_infos))) as pool:
-        yield from pool.map(partial(load_image_cpu, prefetch=prefetch), cam_infos)
+        yield from pool.map(partial(load_image_cpu, prefetch=prefetch, masked=masked), cam_infos)
 
 
-def load_image_cpu(cam_info, *, prefetch):
+def load_image_cpu(cam_info, *, prefetch, masked):
     array = prefetch.take(cam_info.image_path)
     if array is None:
         with Image.open(cam_info.image_path) as image:
             array = np.empty(image_shape(image.size, prefetch.resolution), np.uint8)
             decode_rgb(image, array)
+    if masked:  # Byte 0 marks a masked pixel, so valid pixels start at 1.
+        array = np.maximum(array, 1)
+        if cam_info.mask_path:
+            array *= load_mask(cam_info.mask_path, *array.shape[1:])
     return torch.from_numpy(array)
 
 
 class Camera(NativeCamera):
-    def __init__(self, uid, image_name, transforms, tanfovx, tanfovy, image_stack, image, image_index):
+    def __init__(self, uid, image_name, transforms, tanfovx, tanfovy, image_stack, image, image_index,
+                 lens=(), masked=False):
         view, center, rotation = transforms
         _, height, width = image.shape
-        super().__init__(uid, height, width, view, center, rotation, tanfovx, tanfovy, image_stack, image_index, image)
+        super().__init__(uid, height, width, view, center, rotation, tanfovx, tanfovy, image_stack, image_index, image,
+                         lens, masked)
+        self.lens = lens
+        self.masked = masked
         self.image_name = image_name
-        self.resolution_key = (height, width)
+        self.resolution_key = (height, width, *lens[:1])  # a batch shares image size and camera model
 
 
 def shuffled_stack(rows):
@@ -67,26 +84,31 @@ class CameraSet:
             result.append({'id': uid, 'img_name': m.image_name, 'width': m.width, 'height': m.height,
                            'position': pose[:3, 3].tolist(), 'rotation': pose[:3, :3].tolist(),
                            'fy': fov2focal(m.fov_y, m.height), 'fx': fov2focal(m.fov_x, m.width)})
+            if m.lens:
+                result[-1]['camera_model'] = {1: 'OPENCV_FISHEYE', 2: 'EQUIRECTANGULAR'}[int(m.lens[0])]
         return result
 
     def load(self, prefetch, schedule=None):
         metadata = list(self.metadata())
-        cpu_images = list(decode_images(metadata, prefetch=prefetch))
+        masked = any(m.mask_path for m in self.info)
+        cpu_images = list(decode_images(metadata, prefetch=prefetch, masked=masked))
         rotations, translations = self.rotations[self.indices], self.translations[self.indices]
         image_rows = camera_upload.upload_camera_images(cpu_images)
         self.stacked_transforms, poses = camera_upload.upload_camera_transforms(rotations, translations)
         self.cameras = [Camera(uid, m.image_name, pose, float(np.tan(m.fov_x / 2.0)), float(np.tan(m.fov_y / 2.0)),
-                               *image) for uid, (m, image, pose) in enumerate(zip(metadata, image_rows, poses))]
+                               *image, m.lens, masked)
+                        for uid, (m, image, pose) in enumerate(zip(metadata, image_rows, poses))]
         self.resolution_cameras = [self.cameras]
         if schedule is not None:
             scales = tuple(scale for scale, _ in schedule.resolution_schedule)
             images = camera_upload.downscale_camera_images(
-                [(cam.image_stack, cam.image_index) for cam in self.cameras], scales)
+                [(cam.image_stack, cam.image_index) for cam in self.cameras], scales, masked)
             for level in images:
                 cameras = []
                 for cam, image in zip(self.cameras, level):
                     pose = cam.world_view_transform, cam.camera_center, cam.view_rotation
-                    cameras.append(Camera(cam.uid, cam.image_name, pose, cam.tanfovx, cam.tanfovy, *image))
+                    cameras.append(Camera(cam.uid, cam.image_name, pose, cam.tanfovx, cam.tanfovy, *image, cam.lens,
+                                          masked))
                 self.resolution_cameras.append(cameras)
 
     def sample_camera_batches(self, schedule, iterations):

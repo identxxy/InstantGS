@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "rasterizer/buffers.h"
 #include "common/launch_graph.h"
 #include "rasterizer/pairs.h"
@@ -421,7 +422,7 @@ static CudaRasterizer::Rasterizer::ForwardResult forwardImpl(
 		VARIANT,
 		tile_split, imgState.ranges, binningState.point_list, imgState.bucket_offsets, sampleState.bucket_to_tile,
 		sampleState.sampled_T_ar, image.width, image.height, geomState.means2D_conic_opacity, geomState.rgb_opacity,
-		imgState.n_contrib, imgState.max_contrib, image.background, out_color, tile_order,
+		imgState.n_contrib, imgState.max_contrib, image.background, out_color, tile_order, cams.panorama(),
 		stream, chain.graph ? &chain : nullptr);
 
 	finishForwardChain(chain, at, pending);
@@ -581,12 +582,12 @@ void CudaRasterizer::Rasterizer::backward(const Cameras& cams, const GaussianInp
 			sampleState.bucket_to_tile, sampleState.sampled_T_ar, geomState.means2D_conic_opacity, geomState.rgb_opacity,
 			imgState.n_contrib, imgState.max_contrib, out_color, dL_dpixels_px2,
 			(Mean2DConicColorGrad*)dL_dmean2D_conic_color, (float2*)dL_dmean2D_abs, dL_dopacity, cov2D_depth,
-			variant, resident, freq_transmittance_gate, stream, record);
+			variant, resident, freq_transmittance_gate, cams.panorama(), stream, record);
 	}
 
 	BACKWARD::preprocessAndStep(B, scene.P, scene.D, (float3*)scene.means3D, visibility_filter_bits,
 		(const vec3*)scene.scales, (const vec4*)scene.rotations, image.width, image.height, cams.tan_fovx,
-		cams.tan_fovy, cams.viewmatrix, scene.sh_rest, geomState.clamped_bits, (const vec3*)cams.campos,
+		cams.tan_fovy, cams.lens, cams.viewmatrix, scene.sh_rest, geomState.clamped_bits, (const vec3*)cams.campos,
 		(const Mean2DConicColorGrad*)dL_dmean2D_conic_color, (const float2*)dL_dmean2D_abs, dL_dopacity,
 		cams.image_indices,
 		sh, step, stream, record);

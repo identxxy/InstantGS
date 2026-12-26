@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import errno
 import os
 from collections import Counter
@@ -18,14 +19,15 @@ class SceneInfo(NamedTuple):
     ply_path: Optional[str]
 
 
-def read_colmap_scene_info(path, images, eval, *, require_point_cloud=True, cam_extrinsics=None):
+def read_colmap_scene_info(path, images, eval, *, require_point_cloud=True, cam_extrinsics=None,
+                           fisheye_max_angle):
     sparse = sparse_directory(path)
     cam_extrinsics = (read_extrinsics_binary(os.path.join(sparse, "images.bin")) if cam_extrinsics is None
                       else cam_extrinsics)
     cameras_path = os.path.join(sparse, "cameras.bin")
     cam_intrinsics = read_intrinsics_binary(cameras_path)
     rotations, translations, info = read_colmap_cameras(cam_extrinsics, cam_intrinsics, os.path.join(path, images),
-                                                        cameras_path)
+                                                        cameras_path, fisheye_max_angle)
     rows = sorted(range(len(info)), key=lambda i: info[i].image_name)
     if eval:
         train_rows, test_rows = [row for i, row in enumerate(rows) if i % 8], rows[::8]
@@ -72,23 +74,46 @@ def get_scene_radius(cam_info, points=None):
     return radius
 
 
-def read_colmap_cameras(cam_extrinsics, cam_intrinsics, images_folder, cameras_path):
+def fisheye_lens(camera_id, intr, max_angle):
+    fx, fy, cx, cy, k1, k2, k3, k4 = (float(p) for p in intr.params)
+    # Gaussians are kept up to max_angle degrees, or up to the angle where the radius polynomial stops growing.
+    theta = np.radians(np.linspace(0, max_angle, 2000))
+    slope = 1 + 3 * k1 * theta**2 + 5 * k2 * theta**4 + 7 * k3 * theta**6 + 9 * k4 * theta**8
+    falling = np.flatnonzero(slope < 0.1)
+    if len(falling):
+        max_angle = np.degrees(theta[falling[0]])
+        print(f"Camera {camera_id}: the distortion polynomial stops growing, Gaussians are kept up to {max_angle:.1f} deg")
+    max_angle = float(np.radians(max_angle))
+    return (1.0, fx / intr.width, fy / intr.height, cx / intr.width, cy / intr.height, k1, k2, k3, k4, max_angle)
+
+
+def read_colmap_cameras(cam_extrinsics, cam_intrinsics, images_folder, cameras_path, fisheye_max_angle):
     count = len(cam_extrinsics)
     rotations, translations = np.empty((count, 3, 3)), np.empty((count, 3))
     info = []
+    lenses = {camera_id: fisheye_lens(camera_id, intr, fisheye_max_angle)
+              for camera_id, intr in cam_intrinsics.items() if intr.model == "OPENCV_FISHEYE"}
     for row, extr in enumerate(cam_extrinsics.values()):
         intr = cam_intrinsics[extr.camera_id]
+        lens = ()
         if intr.model == "SIMPLE_PINHOLE":
             focal_x = focal_y = intr.params[0]
         elif intr.model == "PINHOLE":
             focal_x, focal_y = intr.params[0], intr.params[1]
+        elif intr.model == "OPENCV_FISHEYE":
+            focal_x, focal_y = intr.params[0], intr.params[1]
+            lens = lenses[extr.camera_id]
+        elif intr.model == "EQUIRECTANGULAR":
+            focal_x, focal_y = intr.width / (2 * np.pi), intr.height / np.pi
+            lens = (2.0, 1 / (2 * np.pi), 1 / np.pi, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0)
         else:
             raise unsupported_camera_model(cameras_path, intr.model)
+        mask_path = os.path.join(os.path.dirname(images_folder), "masks", f"{extr.camera_id}.png")
         rotations[row] = qvec2rotmat(np.asarray(extr.qvec)).T
         translations[row] = extr.tvec
         info.append(CameraMetadata(focal2fov(focal_y, intr.height), focal2fov(focal_x, intr.width),
                                    os.path.join(images_folder, extr.name), os.path.splitext(extr.name)[0],
-                                   intr.width, intr.height))
+                                   intr.width, intr.height, mask_path if os.path.exists(mask_path) else "", lens))
     for stem, count in Counter(m.image_name for m in info).items():
         if count > 1:
             raise ValueError(f"{images_folder}: image name stems must be unique, got {count} images named {stem!r}")

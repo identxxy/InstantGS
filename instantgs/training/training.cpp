@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "training/training.h"
 #include <ATen/ops/empty.h>
 #include <algorithm>
@@ -239,6 +240,8 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     }
     arguments.tan_fovx.push_back(viewpoint_cam.tanfovx);
     arguments.tan_fovy.push_back(viewpoint_cam.tanfovy);
+    arguments.lens.push_back(viewpoint_cam.lens);
+    arguments.masked = viewpoint_cam.masked;
     targets.push_back(viewpoint_cam.target);
     if (freq_cameras) {
       const uint64_t draw_index = static_cast<uint64_t>(step) * kMaxBatchViews + freq_cameras->seed_hashes.size();

@@ -1,4 +1,6 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
+#include "common/lens.h"
 #include <ATen/ops/empty.h>
 #include <ATen/core/Tensor.h>
 #include <tuple>
@@ -16,6 +18,8 @@ struct Camera {
   float tanfovx, tanfovy;
   ImageStackIndex image_stack_index;
   at::Tensor target;
+  Lens lens{};
+  bool masked = false;  // byte 0 of the target marks a masked pixel
 };
 
 struct ForwardSettings {

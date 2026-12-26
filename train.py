@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import json
 import os
 import sys
@@ -94,7 +95,8 @@ def evaluate(scene, compact_box_mult, skip_lpips, *, quiet=False):
         torch.cuda.empty_cache()
         metrics = ImageMetrics(None if skip_lpips else load_lpips())
         for _, chunk in view_batches(views, quiet=quiet):
-            metrics.add(zip(render_state.render_byte_images(chunk), (view.original_image for view in chunk)))
+            metrics.add(zip(render_state.render_byte_images(chunk), (view.original_image for view in chunk)),
+                        masked=chunk[0].masked)
         print(f"[test] Rendered {len(views)} frames for metrics")
         return mean_image_metrics(metrics.per_view_scores())
 

@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "training/training.h"
 #include <ATen/core/grad_mode.h>
 #include <c10/cuda/CUDAException.h>
@@ -36,7 +37,8 @@ void TrainingState::train_step(size_t iteration)
   const int loss_record = execution.list.count;
   recordLoss(execution.list.recs[loss_record], reinterpret_cast<const __half2*>(pixels.color_px2.data_ptr()),
       target_data, reinterpret_cast<__half2*>(pixels.gradient_px2.data_ptr()), views, channels, height, width,
-      loss.c1, loss.c2, loss.lambda_l1, loss.lambda_dssim, loss.lambda_l2);
+      loss.c1, loss.c2, loss.lambda_l1, loss.lambda_dssim, loss.lambda_l2,
+      camera_batch.draw.masked, camera_batch.draw.lens[0].model == Lens::kEquirect);
   ++execution.list.count;
   logTrainingLoss(execution, call, loss_record, targets, pixels.gradient_px2, pixels.gradient);
 
@@ -48,6 +50,7 @@ void TrainingState::train_step(size_t iteration)
     const auto forward_statistics = geometryStatistics(context.scene.geomBuffer, context.cov2D_depth, B, P);
     const auto projected_grads = projectedGradTensor(render_pkg.projected_grads, B, P);
     UpdateFreqStatsCUDA(call, *camera_batch.freq_cameras, camera_batch.draw.tan_fovx, camera_batch.draw.tan_fovy,
+        camera_batch.draw.lens,
         freq_settings, forward_statistics, parameters,
         projected_grads, pixels.gradient_px2, statistics, probes);
   }

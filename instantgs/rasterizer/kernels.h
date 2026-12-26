@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 
 #include <cstddef>
@@ -126,7 +127,7 @@ namespace FORWARD
 		const uint32_t* point_list, const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile,
 		uint2* sampled_T_ar, int W, int H, const Mean2DConicOpacity* means2D_conic_opacity,
 		const RGBOpacity* rgb_opacity, uint32_t* n_contrib, uint32_t* max_contrib, const float* bg_color,
-		void* out_color, const TileOrderTable& tile_order, cudaStream_t stream,
+		void* out_color, const TileOrderTable& tile_order, bool panorama, cudaStream_t stream,
 			launch_graph::List* record);
 
 	template <Variant VARIANT>
@@ -176,11 +177,12 @@ namespace BACKWARD
 		const Mean2DConicOpacity* means2D_conic_opacity, const RGBOpacity* rgb_opacity, const uint32_t* n_contrib,
 		const uint32_t* max_contrib, const __half2* out_color, const uint32_t* dL_dpixels_px2,
 		Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity, float* cov2D_depth,
-		RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate,
+		RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate, bool panorama,
 		cudaStream_t stream, launch_graph::List* record);
 
 	void preprocessAndStep(int B, int P, int degree, const float3* means, const unsigned int* visibility_filter_bits,
 		const vec3* scales, const vec4* rotations, int width, int height, const float* tan_fovx, const float* tan_fovy,
+		const Lens* lens,
 		const float* viewmatrix, const signed char* sh_rest, const uint32_t* clamped_bits, const vec3* campos,
 		const Mean2DConicColorGrad* dL_dmean2D_conic_color, const float2* dL_dmean2D_abs, const float* dL_dopacity,
 		const CameraImageIndices& image_indices, const ShAdamState& sh, const AdamStep& step, cudaStream_t stream,

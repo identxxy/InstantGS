@@ -1,10 +1,12 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "rasterizer/kernels.h"
 
 #include "common/cuda.cuh"
 #include "common/overflow.cuh"
-#include "rasterizer/projection.cuh"
+#include "rasterizer/panorama.cuh"
 #include "training/adam.cuh"
 
+#include <climits>
 #include <algorithm>
 #include <cuda_pipeline.h>
 namespace cg = cooperative_groups;
@@ -193,11 +195,36 @@ __device__ __forceinline__ void prefetchGaussianReductionLines(const int g, cons
 		prefetchL2(dL_dmean2D_abs + g);
 }
 
-template <bool ABS_GRAD, bool HAS_COV2D_MAXT>
-__device__ __forceinline__ void bucketReduceGaussian(const BucketReduction& reduction, const uint32_t lane,
-	const int gid, const float dx, const float dy0, const float3 conic, const BucketSums& sums,
+// Marks a slot whose gradient is to be mapped back to the polar plane of a panorama.
+constexpr int kPolarSlot = INT_MIN;
+
+// Each lane holds one gradient component, see bucketReductionLane.
+__device__ __forceinline__ float polarLaneSum(const PanoramaTile& tile, const uint32_t lane, const float lane_sum,
+	const bool polar)
+{
+	const auto component = [&](const uint32_t c) { return __shfl_sync(kFullMask, lane_sum, (lane & kHalfWarp) + c); };
+	const SplatTileGradient pixels = {component(0u), component(8u), component(4u), component(12u), component(1u)};
+	if (!polar)
+		return lane_sum;
+	const SplatTileGradient plane = planeGradient(tile, pixels);
+	switch (lane % kHalfWarp)
+	{
+	case 0: return plane.mean_x;
+	case 8: return plane.mean_y;
+	case 4: return plane.a;
+	case 12: return plane.b;
+	case 1: return plane.c;
+	case 2: return lane_sum * fabsf(tile.inv_det);  // absolute gradient along a row, whose pixels are |det| wide
+	default: return lane_sum;
+	}
+}
+
+template <bool ABS_GRAD, bool HAS_COV2D_MAXT, bool PANORAMA>
+__device__ __forceinline__ void bucketReduceGaussian(const BucketReduction& reduction, const PanoramaTile& tile,
+	const uint32_t lane, const int slot_gid, const float dx, const float dy0, const float3 conic, const BucketSums& sums,
 	const float opacity_exponent, float* __restrict__ cov2D_depth)
 {
+	const int gid = PANORAMA ? slot_gid & INT_MAX : slot_gid;
 	const float4 d1 = mma16816(sums.grad_color[0], sums.grad_color[1], sums.w0, sums.w1, reduction.color_weight,
 		reduction.moment_weight);
 	const float4 d2 = mma1688(sums.w0, sums.w1, reduction.quad_weight);
@@ -230,6 +257,9 @@ __device__ __forceinline__ void bucketReduceGaussian(const BucketReduction& redu
 	k1 += __shfl_xor_sync(kFullMask, laneSelect<4u>(lane, s1, s3), 4);
 	float lane_sum = laneSelect<8u>(lane, k1, k0);
 	lane_sum += __shfl_xor_sync(kFullMask, laneSelect<8u>(lane, k0, k1), 8);
+	if constexpr (PANORAMA)
+		if (__any_sync(kFullMask, slot_gid < 0))
+			lane_sum = polarLaneSum(tile, lane, lane_sum, slot_gid < 0);
 	if constexpr (HAS_COV2D_MAXT)
 	{
 		const uint32_t hit = __ballot_sync(kFullMask, sums.maxT_hit != 0u) >> (lane & kHalfWarp);
@@ -359,7 +389,7 @@ __device__ __forceinline__ void bucketBlendPixel2(const BucketPixel2Gate& gate, 
 
 static __device__ uint32_t g_render_background_words[NUM_CHANNELS];
 
-template <RenderVariant VARIANT, bool CAMERA_BATCH>
+template <RenderVariant VARIANT, bool CAMERA_BATCH, bool PANORAMA>
 __global__ void __launch_bounds__(32 * kBucketWarpsPerBlock)
 renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
 	int W, int H, const TileGrid tiles, const uint32_t* __restrict__ per_tile_bucket_offset,
@@ -407,6 +437,7 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 	uint32_t slot_index = (uint32_t)(reinterpret_cast<const unsigned char*>(own_slots) - bucket_smem)
 		/ sizeof(PreparedSlot);
 	__half2 j_rel = h_zero;
+	PanoramaTile panorama{};
 
 	for (;;)
 	{
@@ -585,6 +616,10 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 					}
 					__pipeline_wait_prior(0);
 					PreparedSlot* const prepared = reinterpret_cast<PreparedSlot*>(slots);
+					PanoramaTile claimed{};
+					if constexpr (PANORAMA)
+						claimed = panoramaTile({(float)(tile_x * BLOCK_X + BLOCK_X / 2),
+							(float)(tile_y * BLOCK_Y + BLOCK_Y / 2)}, (float)W, (float)H);
 					#pragma unroll
 					for (int i = 0; i < kCopyPasses; ++i)
 					{
@@ -592,10 +627,16 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 						if (s >= bucket_count)
 							break;
 						const BucketSlot landed = slots[s];
-						const float4 c = unpackConicOpacity(landed.mean2D_conic_opacity);
+						float2 xy = landed.mean2D_conic_opacity.xy;
+						float4 c = unpackConicOpacity(landed.mean2D_conic_opacity);
+						int gid = landed.gid;
+						if constexpr (PANORAMA)
+						{
+							gid |= polarSplat(c.w) ? kPolarSlot : 0;
+							splatInTile(claimed, xy, c);
+						}
 						const float w = conicCholesky(c).w;
-						prepared[s] = {landed.mean2D_conic_opacity.xy, {c.x, c.y, fminf(c.z, -(w * w))}, landed.gid,
-							landed.appearance};
+						prepared[s] = {xy, {c.x, c.y, fminf(c.z, -(w * w))}, gid, landed.appearance};
 					}
 					__syncwarp();
 					if (owner)
@@ -654,6 +695,9 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 			}
 		}
 
+		if constexpr (PANORAMA)
+			panorama = panoramaTile({floorf(x_pix / BLOCK_X) * BLOCK_X + BLOCK_X / 2,
+				floorf(y_pix_base / BLOCK_Y) * BLOCK_Y + BLOCK_Y / 2}, (float)W, (float)H);
 		uint32_t run = __reduce_min_sync(kFullMask, (uint32_t)__half2int_rz(__low2half(j_rel)));
 		const auto step = [&]() {
 			j_rel = __hsub2(j_rel, h_one);
@@ -701,7 +745,7 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 			blend(std::integral_constant<int, 1>());
 			blend(std::integral_constant<int, 2>());
 			blend(std::integral_constant<int, 3>());
-			bucketReduceGaussian<ABS_GRAD, HAS_COV2D_MAXT>(reduction, lane, gid, dx, dy0,
+			bucketReduceGaussian<ABS_GRAD, HAS_COV2D_MAXT, PANORAMA>(reduction, panorama, lane, gid, dx, dy0,
 				conic, sums, opacity_exponent, cov2D_depth);
 			++slot_index;
 		};
@@ -800,24 +844,34 @@ static size_t bucketSmemBytes(int shift)
 {
 	return (size_t)kBucketWarpsPerBlock * 2 * (bucketSlotBytes() << shift);
 }
-template <bool CAMERA_BATCH>
-static decltype(&renderCUDA<RenderVariant::kPlain, CAMERA_BATCH>) renderKernel(const RenderVariant variant)
+template <bool CAMERA_BATCH, bool PANORAMA>
+static decltype(&renderCUDA<RenderVariant::kPlain, CAMERA_BATCH, PANORAMA>) renderKernel(const RenderVariant variant)
 {
 	switch (variant)
 	{
-	case RenderVariant::kStatistics: return renderCUDA<RenderVariant::kStatistics, CAMERA_BATCH>;
-	case RenderVariant::kAbsMean: return renderCUDA<RenderVariant::kAbsMean, CAMERA_BATCH>;
-	case RenderVariant::kPlainBackground: return renderCUDA<RenderVariant::kPlainBackground, CAMERA_BATCH>;
-	case RenderVariant::kAbsMeanBackground: return renderCUDA<RenderVariant::kAbsMeanBackground, CAMERA_BATCH>;
-	case RenderVariant::kStatisticsBackground: return renderCUDA<RenderVariant::kStatisticsBackground, CAMERA_BATCH>;
+	case RenderVariant::kStatistics: return renderCUDA<RenderVariant::kStatistics, CAMERA_BATCH, PANORAMA>;
+	case RenderVariant::kAbsMean: return renderCUDA<RenderVariant::kAbsMean, CAMERA_BATCH, PANORAMA>;
+	case RenderVariant::kPlainBackground: return renderCUDA<RenderVariant::kPlainBackground, CAMERA_BATCH, PANORAMA>;
+	case RenderVariant::kAbsMeanBackground: return renderCUDA<RenderVariant::kAbsMeanBackground, CAMERA_BATCH, PANORAMA>;
+	case RenderVariant::kStatisticsBackground: return renderCUDA<RenderVariant::kStatisticsBackground, CAMERA_BATCH, PANORAMA>;
 	case RenderVariant::kPlain: break;
 	}
-	return renderCUDA<RenderVariant::kPlain, CAMERA_BATCH>;
+	return renderCUDA<RenderVariant::kPlain, CAMERA_BATCH, PANORAMA>;
+}
+static auto renderKernel(const bool batch, const bool panorama, const RenderVariant variant)
+{
+	return panorama ? (batch ? renderKernel<true, true>(variant) : renderKernel<false, true>(variant))
+		: (batch ? renderKernel<true, false>(variant) : renderKernel<false, false>(variant));
 }
 cudaError_t BACKWARD::queryBucketOccupancy(int B, RenderVariant variant, int shift, int& per_sm)
 {
-	const auto kernel = B > 1 ? renderKernel<true>(variant) : renderKernel<false>(variant);
-	return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, 32 * kBucketWarpsPerBlock, bucketSmemBytes(shift));
+	int blocks[2];
+	for (const bool panorama : {false, true})
+		if (const cudaError_t error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks[panorama],
+				renderKernel(B > 1, panorama, variant), 32 * kBucketWarpsPerBlock, bucketSmemBytes(shift)))
+			return error;
+	per_sm = std::min(blocks[0], blocks[1]);
+	return cudaSuccess;
 }
 
 void BACKWARD::render(int B, const uint2* ranges, const uint32_t* point_list,
@@ -826,13 +880,13 @@ void BACKWARD::render(int B, const uint2* ranges, const uint32_t* point_list,
 	const Mean2DConicOpacity* means2D_conic_opacity, const RGBOpacity* rgb_opacity, const uint32_t* n_contrib,
 	const uint32_t* max_contrib, const __half2* out_color, const uint32_t* dL_dpixels_px2,
 	Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity, float* cov2D_depth,
-	const RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate,
+	const RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate, const bool panorama,
 	cudaStream_t stream, launch_graph::List* record)
 {
 	const unsigned int cap_blocks = blocksFor(buckets.cap, kBucketWarpsPerBlock);
 	const size_t slot_bytes = bucketSmemBytes(max_shift);
 
-	const auto kernel = B > 1 ? renderKernel<true>(variant) : renderKernel<false>(variant);
+	const auto kernel = renderKernel(B > 1, panorama, variant);
 	launch_graph::launchOrRecord(stream, record, kernel, dim3(std::min(cap_blocks, (unsigned int)resident_blocks)),
 		dim3(32 * kBucketWarpsPerBlock), (unsigned int)slot_bytes,
 		buckets, ranges, point_list, W, H, tileGrid(W, H), per_tile_bucket_offset, bucket_to_tile, sampled_T_ar,
@@ -844,7 +898,7 @@ void BACKWARD::render(int B, const uint2* ranges, const uint32_t* point_list,
 void BACKWARD::loadTrainingKernels(int B, RenderVariant launched_variant)
 {
 	constexpr const char* kLoad = "backward kernel load";
-	loadKernels(kLoad, B > 1 ? renderKernel<true>(launched_variant) : renderKernel<false>(launched_variant));
+	loadKernels(kLoad, renderKernel(B > 1, false, launched_variant));
 	dispatchBatch<1>(B, [](auto b) {
 		constexpr int batch = decltype(b)::value;
 		loadKernels(kLoad, zeroVisibleProjectedGradsCUDA<batch>);

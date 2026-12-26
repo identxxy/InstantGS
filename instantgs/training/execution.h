@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #pragma once
 #include <ATen/core/Tensor.h>
 #include <array>
@@ -42,6 +43,8 @@ struct TrainingDrawArgs
 {
 	at::Tensor viewmatrix, campos;
 	std::vector<float> tan_fovx, tan_fovy;
+	std::vector<Lens> lens;
+	bool masked = false;  // the same for every camera of a scene
 	std::vector<int64_t> image_indices;
 	int image_height = 0;
 	int image_width = 0;

@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
@@ -277,7 +278,7 @@ TrainingForwardResult trainingForward(Execution& execution, TrainingCall& call, 
 	const auto order = tileOrder(d.tile_caches, call.tile_cache_states, horizontalTiles(W) * verticalTiles(H), replay);
 	const Rasterizer::Cameras cams = {
 		B, d.viewmatrix.data_ptr<float>(), d.campos.data_ptr<float>(), d.tan_fovx.data(), d.tan_fovy.data(),
-		image_indices, execution.depth_scale};
+		image_indices, execution.depth_scale, d.lens.data()};
 	const auto scene = gaussianInputs(P, d.degree, s.means3D, s.dc, s.sh_rest, s.opacity,
 		s.scales, s.rotations, s.compact_box_mult);
 	const Rasterizer::ImageSettings image{W, H, s.background.data_ptr<float>()};
@@ -365,7 +366,7 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 
 	const CudaRasterizer::Rasterizer::Cameras cams = {
 		B, d.viewmatrix.data_ptr<float>(), d.campos.data_ptr<float>(), d.tan_fovx.data(), d.tan_fovy.data(),
-			image_indices};
+			image_indices, 0.0f, d.lens.data()};
 	using CudaRasterizer::Rasterizer;
 	Rasterizer::GaussianInputs scene{};
 	scene.P = P;
@@ -420,7 +421,7 @@ at::Tensor renderForward(const at::Tensor& background, const GaussianParameters&
 	const auto buffers = forwardBuffers(geom, binning, image, sample);
 	const CudaRasterizer::Rasterizer::Cameras cams = {
 		1, camera.world_view_transform.data_ptr<float>(), camera.camera_center.data_ptr<float>(),
-		&camera.tanfovx, &camera.tanfovy, CameraImageIndices{}, depth_scale};
+		&camera.tanfovx, &camera.tanfovy, CameraImageIndices{}, depth_scale, &camera.lens};
 	const auto scene = gaussianInputs(P, degree, xyz, dc, sh_rest, opacities, scaling, rotation, compact_box_mult);
 	const CudaRasterizer::Rasterizer::ImageSettings image_settings{image_width, image_height, color.data_ptr<float>()};
 	CudaRasterizer::Rasterizer::forwardRender<VARIANT>(buffers, cams, scene, image_settings, output, xyz.get_device(),

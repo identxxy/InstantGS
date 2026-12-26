@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import os
 import struct
 from typing import NamedTuple
@@ -21,7 +22,8 @@ class Camera(NamedTuple):
 CAMERA_MODELS = {
     0: ("SIMPLE_PINHOLE", 3), 1: ("PINHOLE", 4), 2: ("SIMPLE_RADIAL", 4), 3: ("RADIAL", 5), 4: ("OPENCV", 8),
     5: ("OPENCV_FISHEYE", 8), 6: ("FULL_OPENCV", 12), 7: ("FOV", 5), 8: ("SIMPLE_RADIAL_FISHEYE", 4),
-    9: ("RADIAL_FISHEYE", 5), 10: ("THIN_PRISM_FISHEYE", 12)}
+    9: ("RADIAL_FISHEYE", 5), 10: ("THIN_PRISM_FISHEYE", 12),
+    17: ("EQUIRECTANGULAR", 2)}  # width, height
 
 
 def sparse_directory(path):

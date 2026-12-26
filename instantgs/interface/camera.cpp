@@ -1,3 +1,4 @@
+// Modified from upstream InstantGS for fisheye and panorama cameras.
 #include "scene.h"
 #include "image.h"
 #include <torch/csrc/utils/pybind.h>
@@ -5,6 +6,10 @@
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_strided.h>
 #include <ATen/ops/_upsample_bilinear2d_aa.h>
+#include <ATen/ops/clamp_min.h>
+#include <ATen/ops/gt.h>
+#include <ATen/ops/mul.h>
+#include <ATen/ops/ne.h>
 #include <ATen/ops/linalg_inv.h>
 #include <pybind11/numpy.h>
 #include <algorithm>
@@ -118,22 +123,29 @@ std::vector<StackedCameraImage> uploadCameraImages(const std::vector<at::Tensor>
   return stacked;
 }
 
-at::Tensor downscaleImageStack(const at::Tensor& image_stack, int64_t height, int64_t width)
+at::Tensor downscaleImageStack(const at::Tensor& image_stack, int64_t height, int64_t width, bool masked)
 {
   const auto& divisor = byteImageDivisor(image_stack.device());
   auto output = at::empty({image_stack.size(0), image_stack.size(1), height, width}, image_stack.options());
   constexpr int64_t chunk_size = 4;
   for (int64_t start = 0; start < image_stack.size(0); start += chunk_size) {
     const auto stop = std::min(start + chunk_size, image_stack.size(0));
-    auto normalized = byteImageToNormalized(image_stack.slice(0, start, stop), divisor);
-    auto low = at::_upsample_bilinear2d_aa(normalized, {height, width}, false);
-    output.slice(0, start, stop).copy_(quantizeImageBytesInPlace(low));
+    const auto bytes = image_stack.slice(0, start, stop);
+    auto low = at::_upsample_bilinear2d_aa(byteImageToNormalized(bytes, divisor), {height, width}, false);
+    if (!masked) {
+      output.slice(0, start, stop).copy_(quantizeImageBytesInPlace(low));
+      continue;
+    }
+    // A pixel stays valid only if all pixels it averages are.
+    const auto weight = at::_upsample_bilinear2d_aa(bytes.ne(0).to(at::kFloat), {height, width}, false);
+    const auto valid = weight.gt(0.999);
+    output.slice(0, start, stop).copy_(quantizeImageBytesInPlace(low).clamp_min(1).mul(valid));
   }
   return output;
 }
 
 std::vector<std::vector<StackedCameraImage>> downscaleCameraImages(
-    const std::vector<ImageStackIndex>& cameras, const std::vector<double>& scales)
+    const std::vector<ImageStackIndex>& cameras, const std::vector<double>& scales, bool masked)
 {
   struct ImageStack {
     at::Tensor images;
@@ -157,7 +169,7 @@ std::vector<std::vector<StackedCameraImage>> downscaleCameraImages(
     };
     auto& stacked = images_per_scale.emplace_back(cameras.size());
     for (const auto& [images, indices] : image_stacks) {
-      auto low = downscaleImageStack(images, low_size(images.size(2)), low_size(images.size(3)));
+      auto low = downscaleImageStack(images, low_size(images.size(2)), low_size(images.size(3)), masked);
       for (int64_t image_index = 0; image_index < static_cast<int64_t>(indices.size()); ++image_index)
         stacked[indices[image_index]] = {low, low.select(0, image_index), image_index};
     }
@@ -170,10 +182,18 @@ void bindScene(py::module_& raster)
   py::class_<Camera>(raster, "Camera")
     .def(py::init([](int64_t uid, int height, int width, const at::Tensor& view, const at::Tensor& center,
                      at::Tensor rotation, float tx, float ty, at::Tensor image_stack, int64_t image_index,
-                     at::Tensor target) {
+                     at::Tensor target, const std::vector<float>& lens, bool masked) {
+      Lens l;
+      if (!lens.empty()) {
+        if (lens.size() != Lens::kFloats)
+          throw py::value_error("lens must hold model, fx/W, fy/H, cx/W, cy/H, k1, k2, k3, k4, max_angle");
+        l = Lens{static_cast<int>(lens[0]), lens[1], lens[2], lens[3], lens[4], lens[5], lens[6], lens[7], lens[8], lens[9]};
+      }
       return Camera{uid, height, width, view.contiguous(), center.contiguous(), std::move(rotation),
-                    tx, ty, ImageStackIndex{std::move(image_stack), image_index}, std::move(target)};
-    }))
+                    tx, ty, ImageStackIndex{std::move(image_stack), image_index}, std::move(target), l, masked};
+    }), py::arg("uid"), py::arg("height"), py::arg("width"), py::arg("view"), py::arg("center"), py::arg("rotation"),
+      py::arg("tanfovx"), py::arg("tanfovy"), py::arg("image_stack"), py::arg("image_index"), py::arg("target"),
+      py::arg("lens") = std::vector<float>{}, py::arg("masked") = false)
     .def_readonly("uid", &Camera::uid)
     .def_readonly("world_view_transform", &Camera::world_view_transform)
     .def_readonly("camera_center", &Camera::camera_center)

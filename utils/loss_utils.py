@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import math
 from functools import cache
 import torch
@@ -12,8 +13,9 @@ def gaussian_window(size, sigma, channels, device, dtype):
     return (taps[:, None] * taps[None, :]).expand(channels, 1, size, size).contiguous().to(device, dtype)
 
 
-def ssim(img1, img2):
-    # Mean SSIM of CHW or NCHW inputs with a per-channel Gaussian window and zero-padded borders.
+def ssim(img1, img2, valid=...):
+    # Mean SSIM of CHW or NCHW inputs with a per-channel Gaussian window and zero-padded borders,
+    # over the pixels of the HW mask valid if one is given.
     size = 11
     channels = img1.shape[-3]
     window = gaussian_window(size, 1.5, channels, img1.device, img1.dtype)
@@ -28,4 +30,4 @@ def ssim(img1, img2):
     sigma12 = local_mean(img1 * img2) - mu1_mu2
     numerator = (2 * mu1_mu2 + C1) * (2 * sigma12 + C2)
     denominator = (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
-    return (numerator / denominator).mean()
+    return (numerator / denominator)[..., valid].mean()

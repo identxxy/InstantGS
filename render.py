@@ -1,3 +1,4 @@
+# Modified from upstream InstantGS for fisheye and panorama cameras.
 import os
 import sys
 from argparse import ArgumentParser
@@ -39,7 +40,8 @@ def render_batch(views, render_state, offset, render_times, writer, metrics):
         render_times.append(perf_counter() - start_time)
     writer.save_frames(filenames, renderings, views)
     if metrics is not None:
-        metrics.add((rendering, view.original_image) for rendering, view in zip(renderings, views))
+        metrics.add(((rendering, view.original_image) for rendering, view in zip(renderings, views)),
+                    masked=views[0].masked)
     writer.wait()
     return filenames
 
@@ -91,6 +93,8 @@ def check_render_arguments(jobs):
     for args in jobs:
         check_option(args.resolution == -1 or args.resolution >= 1, "--resolution/-r", "-1 or at least 1",
                      args.resolution)
+        check_option(0 < args.fisheye_max_angle < 180, "--fisheye_max_angle", "above 0 and below 180",
+                     args.fisheye_max_angle)
         check_option(args.iteration >= -1, "--iteration", "at least -1", args.iteration)
         check_option(args.render_train or not args.skip_test, "--skip_test", "used with --render_train",
                      "no --render_train")
