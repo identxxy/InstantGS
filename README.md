@@ -24,7 +24,7 @@
 > **This fork adds native fisheye and panorama support.** Photos with a COLMAP `OPENCV_FISHEYE` (Kannala-Brandt) or
 > `EQUIRECTANGULAR` camera are trained and rendered in their own projection, without undistortion or cube maps, also
 > beyond 180 degrees. See [Fisheye and panorama images](#fisheye-and-panorama-images). Pinhole scenes behave as
-> upstream. Everything else is the work of the InstantGS authors.
+> upstream. Fork by [XU Xinyuan](https://github.com/identxxy); everything else is the work of the InstantGS authors.
 
 This repository contains the official implementation of InstantGS, which redesigns both the 3DGS training
 algorithm and its GPU execution.
@@ -143,6 +143,10 @@ beyond a field of view of about 60 degrees; use `render.py` for the photos' own 
 The projections are in `instantgs/rasterizer/lens.cuh` (both cameras) and `panorama.cuh` (the seam, and the plane around
 the poles in which Gaussians beyond 45 degrees of latitude are projected). Files changed from upstream say so in their
 first line.
+
+Fisheye and panorama support was added by [XU Xinyuan](https://github.com/identxxy), working on 3D vision, SLAM and
+Gaussian Splatting. Questions and collaborations are welcome, and I am currently looking for an internship:
+[xuxinyuan09@outlook.com](mailto:xuxinyuan09@outlook.com).
 
 ## Viewer
 
